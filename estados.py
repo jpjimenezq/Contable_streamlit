@@ -91,9 +91,10 @@ def _clave_grupo(nombre) -> str:
     return str(nombre).strip().upper()
 
 
-def normalizar_grupos(serie: pd.Series) -> pd.Series:
-    """Unifica mayúsculas y espacios de los grupos con los nombres oficiales de la lista."""
-    canon = {_clave_grupo(g): g for g in GRUPOS_ERI + GRUPOS_ESF_ACTIVO + GRUPOS_ESF_PASIVO}
+def normalizar_grupos(serie: pd.Series, catalogo=None) -> pd.Series:
+    """Unifica mayúsculas y espacios de los grupos con los nombres oficiales (y las categorías añadidas)."""
+    nombres = list(catalogo) if catalogo else GRUPOS_ERI + GRUPOS_ESF_ACTIVO + GRUPOS_ESF_PASIVO
+    canon = {_clave_grupo(g): g for g in nombres}
     return serie.map(lambda x: canon.get(_clave_grupo(x), x) if pd.notna(x) else x)
 
 
@@ -137,15 +138,6 @@ def validar_entrada(df: pd.DataFrame):
         errores.append({"fila": int(g.index[0]) + 2, "columna": "Mes",
                         "motivo": f"El mes «{valor}» no se reconoce ({len(g)} filas)"})
 
-    # Grupos que el programa no conoce: no entrarían en ningún estado
-    conocidos = {_clave_grupo(g) for g in GRUPOS_ERI + GRUPOS_ESF_ACTIVO + GRUPOS_ESF_PASIVO}
-    grupo = df["Grupo"].dropna().astype(str)
-    grupo = grupo[~grupo.map(_clave_grupo).isin(conocidos) & (grupo.str.strip() != "")]
-    for nombre, g in grupo.groupby(grupo):
-        importe = float(numero.loc[g.index].fillna(0).sum())
-        avisos.append({"fila": int(g.index[0]) + 2, "columna": "Grupo",
-                       "motivo": (f"El grupo «{nombre}» no está en la lista del programa: sus {len(g)} filas "
-                                  f"({importe:,.2f}) no entran en ningún estado")})
     return errores, avisos
 
 
@@ -187,47 +179,342 @@ def saldos_patrimonio(base: pd.DataFrame, mes=None) -> dict:
 
 
 # ── Líneas de los estados (con signo de presentación) ─────────────────────────
-def totales_hasta(pivot_eri: pd.DataFrame, mes: str) -> dict:
+def totales_hasta(pivot_eri: pd.DataFrame, mes: str, grupos=None) -> dict:
     """ERI acumulado por grupo: suma de los meses hasta el corte."""
     cols = [m for m in meses_hasta(mes) if m in pivot_eri.columns]
-    return {g: (float(pivot_eri.loc[g, cols].sum()) if g in pivot_eri.index else 0.0) for g in GRUPOS_ERI}
+    return {g: (float(pivot_eri.loc[g, cols].sum()) if g in pivot_eri.index else 0.0)
+            for g in (grupos or GRUPOS_ERI)}
 
 
-def saldos_en_mes(pivot_esf: pd.DataFrame, mes: str) -> dict:
+def saldos_en_mes(pivot_esf: pd.DataFrame, mes: str, grupos=None) -> dict:
     """ESF: saldo de cierre por grupo en el mes de corte."""
-    grupos = GRUPOS_ESF_ACTIVO + GRUPOS_ESF_PASIVO
+    grupos = grupos or (GRUPOS_ESF_ACTIVO + GRUPOS_ESF_PASIVO)
     return {g: (float(pivot_esf.loc[g, mes]) if g in pivot_esf.index and mes in pivot_esf.columns else 0.0)
             for g in grupos}
 
 
 def lineas_eri(totales: dict) -> dict:
-    """Cada línea = −(suma de Saldo Mes): ingresos positivos y gastos negativos."""
+    """Cada línea = −(suma de Saldo Mes): ingresos positivos y gastos negativos.
+    Las categorías añadidas por el usuario (claves que no son de la lista base) van en «extras»."""
     v = lambda g: -float(totales.get(g, 0) or 0)
     ing_ord, otros_ing, ing_fin = v("INGRESOS DE ACTIVIDADES ORDINARIAS"), v("OTROS INGRESOS"), v("INGRESOS FINANCIEROS")
     gtos_adm, otros_gto, gto_fin = v("GASTOS DE ADMINISTRACION"), v("OTROS GASTOS"), v("GASTOS FINANCIEROS")
     impuesto = v("PROVISION DE IMPUESTOS")
-    util_ai = ing_ord + otros_ing + gtos_adm + otros_gto + ing_fin + gto_fin
+    extras = {g: -float(x or 0) for g, x in totales.items() if g not in GRUPOS_ERI}
+    util_ai = ing_ord + otros_ing + gtos_adm + otros_gto + ing_fin + gto_fin + sum(extras.values())
     return {
+        "extras": extras,
         "ing_ord": ing_ord, "otros_ing": otros_ing, "gtos_adm": gtos_adm, "otros_gto": otros_gto,
         "ing_fin": ing_fin, "gto_fin": gto_fin, "impuesto": impuesto,
         "ganancia_bruta": ing_ord, "util_ai": util_ai, "util_per": util_ai + impuesto,
-        "ingresos": ing_ord + otros_ing + ing_fin,
-        "gastos": gtos_adm + otros_gto + gto_fin + impuesto,
+        "ingresos": ing_ord + otros_ing + ing_fin + sum(x for x in extras.values() if x > 0),
+        "gastos": gtos_adm + otros_gto + gto_fin + impuesto + sum(x for x in extras.values() if x < 0),
     }
 
 
-def lineas_esf(saldos: dict, patrimonio: dict, utilidad: float) -> dict:
-    """Activos = +saldo; pasivos = −saldo; patrimonio = cuentas 31 a 37 más la utilidad del período."""
-    grupos = {g: float(saldos.get(g, 0) or 0) for g in GRUPOS_ESF_ACTIVO}
-    grupos.update({g: -float(saldos.get(g, 0) or 0) for g in GRUPOS_ESF_PASIVO})
-    total_activo = sum(grupos[g] for g in GRUPOS_ESF_ACTIVO)
-    total_pasivo = sum(grupos[g] for g in GRUPOS_ESF_PASIVO)
+def lineas_esf(saldos: dict, patrimonio: dict, utilidad: float, catalogo=None) -> dict:
+    """Activos = +saldo; pasivos = −saldo; patrimonio = cuentas 31 a 37 más la utilidad del período.
+    «extras»: categorías añadidas por el usuario, por sección."""
+    lado = {g: "activo" for g in GRUPOS_ESF_ACTIVO}
+    lado.update({g: "pasivo" for g in GRUPOS_ESF_PASIVO})
+    seccion = {}
+    for g, d in (catalogo or {}).items():
+        if d["estado"] == "ESF":
+            lado[g] = d["lado"]
+            if not d["base"]:
+                seccion[g] = d["seccion"]
+    grupos, extras = {}, {}
+    for g in lado:
+        v = float(saldos.get(g, 0) or 0)
+        grupos[g] = v if lado[g] == "activo" else -v
+        if g in seccion:
+            extras.setdefault(seccion[g], {})[g] = grupos[g]
+    total_activo = sum(v for g, v in grupos.items() if lado[g] == "activo")
+    total_pasivo = sum(v for g, v in grupos.items() if lado[g] == "pasivo")
     pat = {k: float(patrimonio.get(k, 0) or 0) for k in CUENTAS_PATRIMONIO}
     pat["periodo"] = float(utilidad)
     total_pat = sum(pat.values())
-    return {"grupos": grupos, "patrimonio": pat, "total_activo": total_activo,
+    return {"grupos": grupos, "extras": extras, "patrimonio": pat, "total_activo": total_activo,
             "total_pasivo": total_pasivo, "total_patrimonio": total_pat,
             "diferencia": total_activo - total_pasivo - total_pat}
+
+
+# ── Categorías y reglas por código (editables desde el portal) ────────────────
+# Cada categoría de los estados (Efectivo, Ingresos ordinarios…) hoy viene escrita como texto en la
+# columna «Grupo» del archivo. Aquí se añaden dos cosas que el usuario puede editar:
+#   1) categorías adicionales (nombre, estado y sección donde aparecen)
+#   2) reglas: «las cuentas cuyo código empiece por X van a la categoría Y»
+# Gana la regla con el código más largo, y se cuenta cada peso una sola vez.
+SECCIONES = {
+    "Activo corriente": ("ESF", "activo"),
+    "Activo no corriente": ("ESF", "activo"),
+    "Pasivo corriente": ("ESF", "pasivo"),
+    "Pasivo no corriente": ("ESF", "pasivo"),
+    "Otros ingresos y gastos (antes de impuesto)": ("ERI", "eri"),
+}
+CATEGORIAS_COLS = ["Categoría", "Estado", "Sección"]
+REGLAS_COLS = ["Código", "Categoría"]
+_CLASE_POR_LADO = {"activo": "1", "pasivo": "2", "eri": "4567"}
+
+
+def _txt(x) -> str:
+    if x is None or (not isinstance(x, str) and pd.isna(x)):
+        return ""
+    return str(x).strip()
+
+
+def _cod_txt(x) -> str:
+    """Código escrito por el usuario: acepta 1110501, '1110501' o 1110501.0."""
+    if isinstance(x, (int, float)) and not pd.isna(x):
+        return str(int(x))
+    s = _txt(x)
+    if s.endswith(".0"):
+        s = s[:-2]
+    return "".join(ch for ch in s if ch.isdigit())
+
+
+def ordenar_meses(meses) -> list:
+    meses = list(meses)
+    return [m for m in MESES_ORDEN if m in meses] + sorted(m for m in meses if m not in MESES_ORDEN)
+
+
+def catalogo_categorias(extra=None):
+    """(catálogo, avisos). catálogo: nombre → {estado, lado, seccion, base}."""
+    cat = {}
+    for g in GRUPOS_ERI:
+        cat[g] = {"estado": "ERI", "lado": "eri", "seccion": None, "base": True}
+    for g in GRUPOS_ESF_ACTIVO:
+        cat[g] = {"estado": "ESF", "lado": "activo", "seccion": None, "base": True}
+    for g in GRUPOS_ESF_PASIVO:
+        cat[g] = {"estado": "ESF", "lado": "pasivo", "seccion": None, "base": True}
+    avisos = []
+    if extra is None or len(extra) == 0:
+        return cat, avisos
+    claves = {_clave_grupo(n) for n in cat}
+    for _, fila in extra.iterrows():
+        nombre = _txt(fila.get("Categoría"))
+        if not nombre:
+            continue
+        estado, secc = _txt(fila.get("Estado")).upper(), _txt(fila.get("Sección"))
+        if _clave_grupo(nombre) in claves:
+            avisos.append(f"La categoría «{nombre}» ya existe; se ignoró la fila repetida.")
+        elif secc not in SECCIONES:
+            avisos.append(f"La categoría «{nombre}» no tiene una sección válida; no se usará.")
+        elif SECCIONES[secc][0] != estado:
+            avisos.append(f"La categoría «{nombre}»: la sección «{secc}» es del {SECCIONES[secc][0]}, "
+                          f"pero el estado indicado es «{estado}»; no se usará.")
+        else:
+            cat[nombre] = {"estado": estado, "lado": SECCIONES[secc][1], "seccion": secc, "base": False}
+            claves.add(_clave_grupo(nombre))
+    return cat, avisos
+
+
+def reglas_validas(reglas, catalogo):
+    """([(código, categoría)], avisos). Ordenadas de la más corta a la más larga."""
+    canon = {_clave_grupo(n): n for n in catalogo}
+    out, avisos = {}, []
+    if reglas is None:
+        return [], avisos
+    for _, fila in reglas.iterrows():
+        cod, nombre = _cod_txt(fila.get("Código")), _txt(fila.get("Categoría"))
+        if not cod and not nombre:
+            continue
+        if not cod:
+            avisos.append(f"Regla sin código (categoría «{nombre}»); se ignoró.")
+            continue
+        cat = canon.get(_clave_grupo(nombre))
+        if cat is None:
+            avisos.append(f"Regla {cod}: la categoría «{nombre}» no existe; se ignoró.")
+            continue
+        if cod[0] not in _CLASE_POR_LADO[catalogo[cat]["lado"]]:
+            avisos.append(f"Regla {cod} → «{cat}»: el código no corresponde a una cuenta de ese tipo de estado; "
+                          f"se ignoró.")
+            continue
+        if cod in out and out[cod] != cat:
+            avisos.append(f"El código {cod} está en dos reglas; se usa la última («{cat}»).")
+        out[cod] = cat
+    return sorted(out.items(), key=lambda kv: (len(kv[0]), kv[0])), avisos
+
+
+def _serie_codigo(b: pd.DataFrame, prefs: set, meses: list, cod: str):
+    """Saldo por mes de una cuenta (su fila de total o, si no hay, la suma de su detalle). None si no existe."""
+    sub = b[b["cod"].str.startswith(cod)]
+    if sub.empty:
+        return None
+    padre = sub[(sub["cod"] == cod) & sub["Nit"].isna()].groupby("Mes")["Saldo Mes"].sum()
+    hojas = sub[~sub["cod"].isin(prefs)].groupby("Mes")["Saldo Mes"].sum()
+    return {m: float(padre[m]) if m in padre.index else float(hojas.get(m, 0.0)) for m in meses}
+
+
+def aplicar_reglas(base: pd.DataFrame, catalogo: dict, reglas: list):
+    """Reparte los saldos entre categorías. Devuelve (aportes, unidades, avisos).
+
+    aportes: DataFrame cod, Mes, cat, valor (la suma por categoría y mes es el resultado).
+    unidades: lista interna para reconstruir el detalle por tercero.
+    """
+    avisos = []
+    b = base[base["cod"] != ""]
+    meses = ordenar_meses(b["Mes"].unique())
+    prefs = _prefijos(b["cod"])
+
+    unidades = []
+    etiquetado = b[b["Grupo"].notna()].copy()
+    etiquetado["Grupo"] = normalizar_grupos(etiquetado["Grupo"], catalogo)
+    for (cod, grupo), g in etiquetado.groupby(["cod", "Grupo"]):
+        unidades.append({"cod": cod, "cat": grupo, "tipo": "real",
+                         "vals": {m: float(v) for m, v in g.groupby("Mes")["Saldo Mes"].sum().items()}})
+
+    for cod, cat in reglas:                      # de la más corta a la más larga
+        debajo = [u for u in unidades if u["tipo"] == "real" and u["cod"].startswith(cod)]
+        if debajo:                               # la regla toma las cuentas que ya traían categoría
+            for u in debajo:
+                u["cat"] = cat
+            # Si el total de la cuenta es mayor que la suma de lo ya asignado (falta detalle en el archivo),
+            # la diferencia también se suma a la categoría. Así la regla «falta sumar» lo corrige.
+            vals = _serie_codigo(b, prefs, meses, cod)
+            if vals is not None:
+                resto = {m: vals[m] - sum(u["vals"].get(m, 0.0) for u in debajo) for m in meses}
+                if any(abs(v) > 0.005 for v in resto.values()):
+                    unidades.append({"cod": cod, "cat": cat, "tipo": "pos", "vals": resto})
+            continue
+        vals = _serie_codigo(b, prefs, meses, cod)
+        if vals is None:
+            avisos.append(f"Regla {cod} → «{cat}»: ese código no aparece en el archivo.")
+            continue
+        ancestros = [u for u in unidades if u["tipo"] in ("real", "pos")
+                     and cod.startswith(u["cod"]) and u["cod"] != cod]
+        if ancestros:                            # se saca de la categoría de la cuenta que la contiene
+            anc = max(ancestros, key=lambda u: len(u["cod"]))
+            unidades.append({"cod": cod, "cat": anc["cat"], "tipo": "neg",
+                             "vals": {m: -v for m, v in vals.items()}})
+        unidades.append({"cod": cod, "cat": cat, "tipo": "pos", "vals": vals})
+
+    filas = [(u["cod"], m, u["cat"], v) for u in unidades for m, v in u["vals"].items() if v != 0]
+    aportes = pd.DataFrame(filas, columns=["cod", "Mes", "cat", "valor"])
+    return aportes, unidades, avisos
+
+
+def construir_estados(base: pd.DataFrame, categorias=None, reglas=None) -> dict:
+    """Pivotes y detalle de ESF y ERI con las categorías y reglas dadas."""
+    catalogo, av1 = catalogo_categorias(categorias)
+    pares, av2 = reglas_validas(reglas, catalogo)
+    aportes, unidades, av3 = aplicar_reglas(base, catalogo, pares)
+
+    grupos = {}
+    for lado, lista_base in (("eri", GRUPOS_ERI), ("activo", GRUPOS_ESF_ACTIVO), ("pasivo", GRUPOS_ESF_PASIVO)):
+        extras = sorted(n for n, d in catalogo.items() if not d["base"] and d["lado"] == lado)
+        grupos[lado] = list(lista_base) + extras
+
+    meses = ordenar_meses(aportes["Mes"].unique()) if len(aportes) else []
+
+    def pivote(lista_grupos):
+        f = aportes[aportes["cat"].isin(lista_grupos)]
+        p = f.groupby(["cat", "Mes"])["valor"].sum().unstack(fill_value=0)
+        p = p.reindex(columns=[m for m in meses if m in p.columns], fill_value=0)
+        return p.reindex([g for g in lista_grupos if g in p.index], fill_value=0)
+
+    pivot_eri_m = pivote(grupos["eri"])
+    pivot_eri = pivot_eri_m.copy()
+    pivot_eri["Total general"] = pivot_eri.sum(axis=1)
+    fila_total = pivot_eri.sum().to_frame().T
+    fila_total.index = ["Total general"]
+    pivot_eri = pd.concat([pivot_eri, fila_total])
+
+    crudo = pivote(grupos["activo"] + grupos["pasivo"])
+    pres = crudo.copy()
+    for g in pres.index:
+        if g in grupos["pasivo"]:
+            pres.loc[g] = -pres.loc[g]
+    act_r = [g for g in grupos["activo"] if g in pres.index]
+    pas_r = [g for g in grupos["pasivo"] if g in pres.index]
+    ta = pres.loc[act_r].sum().to_frame().T; ta.index = ["Total Activo"]
+    tp = pres.loc[pas_r].sum().to_frame().T; tp.index = ["Total Pasivo"]
+    pivot_esf = pd.concat([pres.loc[act_r], ta, pres.loc[pas_r], tp])
+
+    # Detalle por tercero con la categoría final de cada cuenta
+    cat_real = {u["cod"]: u["cat"] for u in unidades if u["tipo"] == "real"}
+    reales = base[(base["cod"] != "") & base["Grupo"].notna()].copy()
+    reales["Grupo"] = reales["cod"].map(cat_real).fillna(normalizar_grupos(reales["Grupo"], catalogo))
+    nombres = base.drop_duplicates("cod").set_index("cod")["Nombre cuenta"].to_dict()
+    sint = []
+    for u in unidades:
+        if u["tipo"] == "real":
+            continue
+        nombre = str(nombres.get(u["cod"], u["cod"])).strip()
+        if u["tipo"] == "neg":
+            nombre += " (reasignada a otra categoría)"
+        for m, v in u["vals"].items():
+            if v != 0:
+                sint.append({"Codigo": u["cod"], "cod": u["cod"], "Nombre cuenta": nombre, "Nit": float("nan"),
+                             "Nombre tercero": float("nan"), "Mes": m, "Saldo Mes": v, "Grupo": u["cat"]})
+    detalle = pd.concat([reales, pd.DataFrame(sint)], ignore_index=True) if sint else reales
+    cats_eri, cats_esf = set(grupos["eri"]), set(grupos["activo"] + grupos["pasivo"])
+    df_eri_raw = detalle[detalle["Grupo"].isin(cats_eri)].copy()
+    df_esf_raw = detalle[detalle["Grupo"].isin(cats_esf)].copy()
+
+    return {"catalogo": catalogo, "grupos": grupos, "aportes": aportes,
+            "pivot_eri": pivot_eri, "pivot_esf": pivot_esf, "pivot_esf_crudo": crudo,
+            "df_eri_raw": df_eri_raw, "df_esf_raw": df_esf_raw,
+            "reglas_aplicadas": pares, "avisos": av1 + av2 + av3}
+
+
+def avisos_grupos(base: pd.DataFrame, catalogo: dict) -> list:
+    """Grupos escritos en el archivo que el programa no conoce: sus filas no entran en ningún estado."""
+    conocidos = {_clave_grupo(n) for n in catalogo}
+    g = base[base["Grupo"].notna()]
+    g = g[~g["Grupo"].map(_clave_grupo).isin(conocidos) & (g["Grupo"].astype(str).str.strip() != "")]
+    out = []
+    for nombre, f in g.groupby("Grupo"):
+        out.append({"grupo": nombre, "filas": len(f), "importe": float(f["Saldo Mes"].sum())})
+    return out
+
+
+def asignacion_actual(base: pd.DataFrame) -> pd.DataFrame:
+    """Cómo viene asignado hoy en el archivo, resumido en el inicio de código más corto que no se mezcla."""
+    b = base[(base["cod"] != "") & base["Grupo"].notna()]
+    por_cod = b.drop_duplicates("cod").set_index("cod")["Grupo"].to_dict()
+    filas = {}
+    for cod, grupo in por_cod.items():
+        for n in range(1, len(cod) + 1):
+            p = cod[:n]
+            if all(g == grupo for c, g in por_cod.items() if c.startswith(p)):
+                filas[(grupo, p)] = None
+                break
+    pares = sorted(filas)
+    # quitar los que ya cubre otro más corto de la misma categoría
+    final = [(g, p) for g, p in pares if not any(q != p and p.startswith(q) for h, q in pares if h == g)]
+    out = pd.DataFrame(final, columns=["Categoría", "Código"])
+    out["Cuentas"] = [sum(c.startswith(p) for c in por_cod) for p in out["Código"]]
+    return out[["Código", "Categoría", "Cuentas"]].sort_values(["Categoría", "Código"]).reset_index(drop=True)
+
+
+def sin_categoria(base: pd.DataFrame, reglas: list, mes: str) -> pd.DataFrame:
+    """Cuentas de balance o de resultados con saldo que no quedaron en ninguna categoría."""
+    b = base[base["cod"] != ""]
+    prefs = _prefijos(b["cod"])
+    etiquetados = set(b.loc[b["Grupo"].notna(), "cod"])
+    hojas = b[~b["cod"].isin(prefs)]
+    cods_regla = [c for c, _ in reglas]
+    filas = []
+    for cod, g in hojas.groupby("cod"):
+        if cod[0] not in "124567":
+            continue
+        if any(cod[:i] in etiquetados for i in range(1, len(cod) + 1)):
+            continue
+        if any(cod.startswith(r) for r in cods_regla):
+            continue
+        if cod[0] in "12":
+            valor, estado = float(g.loc[g["Mes"] == mes, "Saldo Mes"].sum()), "ESF"
+        else:
+            valor, estado = float(g.loc[g["Mes"].isin(meses_hasta(mes)), "Saldo Mes"].sum()), "ERI"
+        if abs(valor) < 0.005:
+            continue
+        filas.append({"Código": cod, "Cuenta": str(g["Nombre cuenta"].iloc[0]).strip(),
+                      "Estado": estado, "Valor al corte": valor})
+    out = pd.DataFrame(filas, columns=["Código", "Cuenta", "Estado", "Valor al corte"])
+    if out.empty:
+        return out
+    return out.reindex(out["Valor al corte"].abs().sort_values(ascending=False).index).reset_index(drop=True)
 
 
 # ── Validaciones de totales contra el Anexo ───────────────────────────────────
