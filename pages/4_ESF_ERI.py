@@ -228,6 +228,7 @@ def calcular_descuadres(base, tolerancia, mes):
 # GENERACIÓN EXCEL FORMATEADO
 # ══════════════════════════════════════════════════════════════════════════════
 FMT_COP_XL  = '_-"$" * #,##0_-;\\-"$" * #,##0_-;_-"$" * "-"_-;_-@_-'
+FMT_COP_CERO_XL = '_-"$" * #,##0_-;\\-"$" * #,##0_-;_-"$" * 0_-;_-@_-'
 FMT_SUB_XL  = '#,##0_);\\(#,##0\\);"-       "'
 
 def F(bold=False, size=13, name="Calibri"):
@@ -840,7 +841,7 @@ def generar_hoja_anexo(ws, df_raw_src, titulo, es_pivot=True, grupos_orden=None)
     borde_g = Border(left=thick_s, right=thin_s, top=thick_s, bottom=thick_s)  # grupos
 
     def fmt_num(cell, bold=False):
-        cell.number_format = FMT_COP_XL
+        cell.number_format = FMT_COP_CERO_XL
         cell.alignment = der
         cell.font = negro_b if bold else negro_n
 
@@ -898,9 +899,9 @@ def generar_hoja_anexo(ws, df_raw_src, titulo, es_pivot=True, grupos_orden=None)
             vals_g = [piv_grp.loc[grp, m] for m in MESES]
             tot_g = sum(abs(v) for v in vals_g)
             for j, v in enumerate(vals_g, 2):
-                cell = ws.cell(fila, j, abs(v) if v != 0 else None)
+                cell = ws.cell(fila, j, abs(v))
                 fmt_num(cell, bold=True); cell.fill = azul_cla; cell.border = borde_n
-            cell = ws.cell(fila, n_cols, tot_g if tot_g != 0 else None)
+            cell = ws.cell(fila, n_cols, tot_g)
             fmt_num(cell, bold=True); cell.fill = azul_cla; cell.border = borde_n
             ws.row_dimensions[fila].collapsed = True
             fila += 1
@@ -915,9 +916,9 @@ def generar_hoja_anexo(ws, df_raw_src, titulo, es_pivot=True, grupos_orden=None)
                 ws.row_dimensions[fila].height = 15
                 c = ws.cell(fila, 1, "  " + cta_lbl); c.font = negro_n; c.alignment = izq; c.border = borde_n
                 for j, v in enumerate(vals_c, 2):
-                    cell = ws.cell(fila, j, abs(v) if v != 0 else None)
+                    cell = ws.cell(fila, j, abs(v))
                     fmt_num(cell); cell.border = borde_n
-                cell = ws.cell(fila, n_cols, tot_c if tot_c != 0 else None)
+                cell = ws.cell(fila, n_cols, tot_c)
                 fmt_num(cell); cell.border = borde_n
                 ws.row_dimensions[fila].outlineLevel = 1      # cuenta: nivel 1, contraída
                 ws.row_dimensions[fila].hidden = True
@@ -937,10 +938,10 @@ def generar_hoja_anexo(ws, df_raw_src, titulo, es_pivot=True, grupos_orden=None)
                     c = ws.cell(fila, 1, "      " + ter_lbl); c.font = negro_it; c.alignment = izq; c.border = borde_n
                     if fill_t: c.fill = fill_t
                     for j, v in enumerate(vals_t, 2):
-                        cell = ws.cell(fila, j, abs(v) if v != 0 else None)
+                        cell = ws.cell(fila, j, abs(v))
                         fmt_num(cell); cell.border = borde_n
                         if fill_t: cell.fill = fill_t
-                    cell = ws.cell(fila, n_cols, tot_t if tot_t != 0 else None)
+                    cell = ws.cell(fila, n_cols, tot_t)
                     fmt_num(cell); cell.border = borde_n
                     if fill_t: cell.fill = fill_t
                     ws.row_dimensions[fila].outlineLevel = 2  # tercero: nivel 2, contraído

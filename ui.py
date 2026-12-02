@@ -284,6 +284,7 @@ a { color: var(--brand); }
 [data-testid="stVerticalBlockBorderWrapper"]:has(> div > [data-testid="stVerticalBlock"] > [data-testid="stElementContainer"] .tool-card) {
     background: var(--surface); border: 1px solid var(--border) !important; border-radius: 20px !important;
     padding: 8px 8px 6px; box-shadow: var(--shadow); transition: .2s;
+    position: relative; cursor: pointer;   /* toda la tarjeta es clicable (ver el ::after del enlace) */
 }
 [data-testid="stVerticalBlockBorderWrapper"]:has(> div > [data-testid="stVerticalBlock"] > [data-testid="stElementContainer"] .tool-card):hover {
     border-color: var(--brand) !important; box-shadow: 0 16px 36px var(--glow);
@@ -298,6 +299,15 @@ a { color: var(--brand); }
     border-radius: 0; font-size: .9rem; font-weight: 600; text-decoration: none; color: var(--brand); transition: .15s;
 }
 [data-testid="stPageLink"] a * { color: inherit !important; }
+/* El enlace se "estira" sobre toda la tarjeta: un clic en cualquier parte abre la herramienta */
+/* Los contenedores interiores no deben ser el punto de referencia del ::after */
+[data-testid="stVerticalBlockBorderWrapper"]:has(> div > [data-testid="stVerticalBlock"] > [data-testid="stElementContainer"] .tool-card) [data-testid="stVerticalBlock"],
+[data-testid="stVerticalBlockBorderWrapper"]:has(> div > [data-testid="stVerticalBlock"] > [data-testid="stElementContainer"] .tool-card) [data-testid="stElementContainer"] {
+    position: static !important;
+}
+[data-testid="stVerticalBlockBorderWrapper"]:has(.tool-card) [data-testid="stPageLink"] a::after {
+    content: ""; position: absolute; inset: 0; border-radius: 20px; z-index: 1;
+}
 [data-testid="stPageLink"] a:hover { color: var(--brand-strong); background: transparent; padding-left: 4px; }
 .tool-icon { width: 48px; height: 48px; border-radius: 14px; display: flex; align-items: center; justify-content: center; margin-bottom: 16px; }
 .tool-icon.blue   { background: var(--brand-soft);  color: var(--brand); }
