@@ -99,6 +99,8 @@ __DARK__
 }
 
 /* Base ---------------------------------------------------------------------- */
+/* Tamaño general de la letra: todo el portal usa rem, así que esto lo reduce de forma pareja */
+html { font-size: 90%; }
 .stApp {
     background: radial-gradient(900px 420px at 92% -8%, var(--glow), transparent 65%), var(--bg);
     color: var(--text);
