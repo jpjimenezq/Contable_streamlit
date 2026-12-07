@@ -19,6 +19,8 @@ import openpyxl
 from openpyxl.styles import Font, Alignment, Border, Side
 import datetime
 import estados as E
+import indicadores as I
+import ui_gerencial as UG
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1148,7 +1150,7 @@ def aplicar_config(cambios: dict):
     """Cambia la configuración (categorías, reglas, patrimonio, validaciones, categorías base) conservando lo
     que ya estaba escrito en las demás tablas, y vuelve a dibujar."""
     actual = st.session_state.get("cfg_cur", {})
-    for k in ("cat", "reg", "pat", "val", "base"):
+    for k in ("cat", "reg", "pat", "val", "base", "indc", "indm"):
         df = cambios.get(k, actual.get(k))
         if df is not None:
             st.session_state[f"cfg_{k}_ini"] = df
@@ -1255,6 +1257,20 @@ with st.sidebar:
                                  help="Diferencias hasta este valor se consideran cuadradas (redondeos).")
 
     st.divider()
+    md("**:material/history: Año anterior** *(opcional)*")
+    if res["base_ant"] is not None:
+        st.caption("Se detectó dentro del mismo archivo (filas con Mes = «PERIODO ANTERIOR»).")
+        zona_ant = st.container()
+    else:
+        uploaded_ant = st.file_uploader(
+            "Archivo Excel del año anterior (misma estructura, hoja terceros_)", type=["xlsx"], key="uploader_anterior")
+        if uploaded_ant is not None:
+            # Guardar bytes en session_state para que sobrevivan reruns
+            st.session_state["_ant_bytes"] = uploaded_ant.read()
+            st.session_state["_ant_name"] = uploaded_ant.name
+        zona_ant = st.container()
+
+    st.divider()
     md("**:material/tune: Filtros**")
     todos_meses = st.toggle("Todos los meses", value=True, key="tog_meses")
     if todos_meses:
@@ -1274,11 +1290,13 @@ if not meses_sel:
 # ── Cálculo de los estados con las categorías y reglas del usuario ───────────
 # (el editor de la pestaña Categorías va primero: sus datos alimentan todo lo demás)
 zona_aviso = st.container()   # el aviso general se llena más abajo, pero queda ARRIBA de las pestañas
-tab_eri, tab_esf, tab_cat, tab_val, tab_exportar = st.tabs([
+tab_eri, tab_esf, tab_cat, tab_val, tab_ind, tab_inf, tab_exportar = st.tabs([
     ":material/trending_up: Estado de Resultados (ERI)",
     ":material/account_balance: Estado de Situación Financiera (ESF)",
     ":material/category: Categorías",
     ":material/fact_check: Validaciones",
+    ":material/speed: Indicadores",
+    ":material/assignment: Informe gerencial",
     ":material/description: Exportar EEFF Formateado",
 ])
 
@@ -1286,7 +1304,9 @@ st.session_state.setdefault("cfg_ver", 0)
 for _k, _f in (("cat", lambda: pd.DataFrame(columns=E.CATEGORIAS_COLS, dtype=object)),
                ("reg", lambda: pd.DataFrame(columns=E.REGLAS_COLS, dtype=object)),
                ("pat", E.tabla_patrimonio_defecto), ("val", E.tabla_validaciones_defecto),
-               ("base", E.tabla_base_defecto)):
+               ("base", E.tabla_base_defecto),
+               ("indc", lambda: I.tabla_codigos_defecto(I.sugerir_codigos(base))),
+               ("indm", I.tabla_metas_defecto)):
     st.session_state.setdefault(f"cfg_{_k}_ini", _f())
 
 with tab_cat:
@@ -1357,26 +1377,21 @@ with tab_cat:
             key=f"ed_base_{ver}", disabled=["Categoría"],
             column_config={"Ocultar si no tiene saldo": st.column_config.CheckboxColumn("Ocultar si no tiene saldo")})
 
-    st.session_state["cfg_cur"] = {"cat": cat_df, "reg": reg_df, "pat": pat_df, "val": val_df, "base": base_df}
+    _prev = st.session_state.get("cfg_cur", {})      # conserva lo que ya estaba escrito en las tablas de indicadores
+    st.session_state["cfg_cur"] = {**{k: _prev[k] for k in ("indc", "indm") if k in _prev},
+                                   "cat": cat_df, "reg": reg_df, "pat": pat_df, "val": val_df, "base": base_df}
 
     cb1, cb2 = st.columns(2)
     with cb1:
-        buf_cfg = BytesIO()
-        with pd.ExcelWriter(buf_cfg, engine="openpyxl") as xw:
-            for hoja, df_x in (("Categorías", cat_df), ("Reglas", reg_df), ("Patrimonio", pat_df),
-                               ("Validaciones", val_df), ("Categorías base", base_df)):
-                df_x.to_excel(xw, sheet_name=hoja, index=False)
-        st.download_button(":material/download: Descargar mi configuración", data=buf_cfg.getvalue(),
-                           file_name=f"configuracion_{empresa.strip().replace(' ', '_') or 'empresa'}.xlsx",
-                           use_container_width=True,
-                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                           help="La nube no guarda nada entre sesiones: descárgala y vuelve a cargarla cuando la necesites.")
+        zona_descarga = st.container()   # el botón se dibuja al final, con todas las tablas
     with cb2:
         if st.button(":material/delete: Volver a los valores por defecto", use_container_width=True):
             aplicar_config({"cat": pd.DataFrame(columns=E.CATEGORIAS_COLS, dtype=object),
                             "reg": pd.DataFrame(columns=E.REGLAS_COLS, dtype=object),
                             "pat": E.tabla_patrimonio_defecto(), "val": E.tabla_validaciones_defecto(),
-                            "base": E.tabla_base_defecto()})
+                            "base": E.tabla_base_defecto(),
+                            "indc": I.tabla_codigos_defecto(I.sugerir_codigos(base)),
+                            "indm": I.tabla_metas_defecto()})
     cfg_subida = st.file_uploader("Cargar una configuración guardada (el Excel que descargaste aquí)",
                                   type=["xlsx"], key="cfg_up")
     if cfg_subida is not None and st.session_state.get("cfg_up_id") != (cfg_subida.name, cfg_subida.size):
@@ -1385,7 +1400,9 @@ with tab_cat:
             leidas = {}
             for clave, hoja, cols in (("cat", "Categorías", E.CATEGORIAS_COLS), ("reg", "Reglas", E.REGLAS_COLS),
                                       ("pat", "Patrimonio", E.PAT_COLS), ("val", "Validaciones", E.VAL_COLS),
-                                      ("base", "Categorías base", E.BASE_COLS)):
+                                      ("base", "Categorías base", E.BASE_COLS),
+                                      ("indc", "Indicadores códigos", I.COD_COLS),
+                                      ("indm", "Indicadores metas", I.META_COLS)):
                 if hoja in hojas_cfg:
                     leidas[clave] = hojas_cfg[hoja].reindex(columns=cols)
             if "base" in leidas:
@@ -1405,6 +1422,26 @@ ETQ = {g: d["mostrar"] for g, d in est["catalogo"].items() if d.get("mostrar")} 
 ETQ_INV = {v: k for k, v in ETQ.items()}
 
 eri_act, esf_act = calcular_estados(res, est, mes_corte, cfg)
+
+# ── Año anterior (opcional): lo usan Indicadores, Informe gerencial y Exportar ────────────────
+eri_ant = esf_ant = ant_ctx = None
+with zona_ant:
+    if res["base_ant"] is not None:
+        eri_ant, esf_ant = calcular_anterior_auto(res, cat_df, reg_df, cfg)
+        ant_ctx = {"esf": esf_ant, "eri": eri_ant, "base": res["base_ant"], "mes": None}
+        st.success(":material/check_circle: Año anterior detectado en el mismo archivo.")
+    elif "_ant_bytes" in st.session_state:
+        res_ant = procesar_archivo(st.session_state["_ant_bytes"])
+        if res_ant["errores"]:
+            st.warning(":material/warning: El archivo del año anterior tiene errores y no se usará:")
+            st.dataframe(pd.DataFrame(res_ant["errores"]), use_container_width=True, hide_index=True)
+        else:
+            est_ant = armar_estados(res_ant["base"], cat_df, reg_df, cfg)
+            mes_ant = mes_corte if mes_corte in est_ant["pivot_esf_crudo"].columns else res_ant["ultimo_mes"]
+            eri_ant, esf_ant = calcular_estados(res_ant, est_ant, mes_ant, cfg)
+            ant_ctx = {"esf": esf_ant, "eri": eri_ant, "base": res_ant["base"], "mes": mes_ant}
+            st.success(f":material/check_circle: Año anterior cargado: **{st.session_state.get('_ant_name', '')}** "
+                       f"(corte {mes_ant.title()}).")
 validaciones = E.validar_totales(base, mes_corte, esf_act, eri_act, tolerancia, cfg)
 descuadres = calcular_descuadres(base, tolerancia, mes_corte, cfg)
 hay_dif = any(v["estado"] == "Diferencia" for v in validaciones)
@@ -1709,6 +1746,31 @@ with tab_val:
                      use_container_width=True, hide_index=True, height=min(60 + 36 * len(d), 450))
 
 # ══════════════════════════════════════════════════════════════════════════════
+# TABS INDICADORES E INFORME GERENCIAL
+# ══════════════════════════════════════════════════════════════════════════════
+ctx_ger = {"empresa": empresa, "nit": nit, "periodo": periodo, "mes_corte": mes_corte, "anio": anio, "base": base,
+           "est": est, "cfg": cfg, "catalogo": est["catalogo"], "esf_act": esf_act, "eri_act": eri_act,
+           "validaciones": validaciones, "sin_cat": sin_cat, "mapa": mapa, "ant": ant_ctx, "tolerancia": tolerancia}
+with tab_ind:
+    res_ind = UG.pestana_indicadores(ctx_ger, aplicar_config)
+with tab_inf:
+    UG.pestana_informe(ctx_ger, res_ind)
+
+# La descarga de la configuración va aquí porque ya se dibujaron todas las tablas editables
+with zona_descarga:
+    buf_cfg = BytesIO()
+    cur = st.session_state["cfg_cur"]
+    with pd.ExcelWriter(buf_cfg, engine="openpyxl") as xw:
+        for hoja, clave in (("Categorías", "cat"), ("Reglas", "reg"), ("Patrimonio", "pat"), ("Validaciones", "val"),
+                            ("Categorías base", "base"), ("Indicadores códigos", "indc"), ("Indicadores metas", "indm")):
+            cur[clave].to_excel(xw, sheet_name=hoja, index=False)
+    st.download_button(":material/download: Descargar mi configuración", data=buf_cfg.getvalue(),
+                       file_name=f"configuracion_{empresa.strip().replace(' ', '_') or 'empresa'}.xlsx",
+                       use_container_width=True,
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       help="La nube no guarda nada entre sesiones: descárgala y vuelve a cargarla cuando la necesites.")
+
+# ══════════════════════════════════════════════════════════════════════════════
 # TAB EXPORTAR EEFF FORMATEADO
 # ══════════════════════════════════════════════════════════════════════════════
 with tab_exportar:
@@ -1719,36 +1781,11 @@ with tab_exportar:
         "ER MENSUALIZADO y CONSOL**. Configura la empresa, el mes de corte y el año en el panel lateral."
     )
 
-    # ── Período anterior ─────────────────────────────────────────────────────
-    # Opción 1: detectado automáticamente en el mismo archivo (mes "PERIODO ANTERIOR")
-    # Opción 2: archivo separado del año anterior
-    eri_ant = esf_ant = None
-    if res["base_ant"] is not None:
-        eri_ant, esf_ant = calcular_anterior_auto(res, cat_df, reg_df, cfg)
-        st.success(":material/check_circle: Período anterior detectado en el mismo archivo (fila con Mes = 'PERIODO ANTERIOR')")
+    if ant_ctx:
+        st.success(":material/check_circle: Se usará el año anterior cargado en la barra lateral para las columnas "
+                   "«Período anterior».")
     else:
-        md("**:material/folder_open: Archivo del período anterior** *(opcional)*")
-        uploaded_ant = st.file_uploader(
-            "Sube el archivo Excel del año anterior (misma estructura, hoja 'terceros_')",
-            type=["xlsx"],
-            key="uploader_anterior",
-        )
-        if uploaded_ant is not None:
-            # Guardar bytes en session_state para que sobrevivan reruns
-            st.session_state["_ant_bytes"] = uploaded_ant.read()
-            st.session_state["_ant_name"]  = uploaded_ant.name
-
-        if "_ant_bytes" in st.session_state:
-            res_ant = procesar_archivo(st.session_state["_ant_bytes"])
-            if res_ant["errores"]:
-                st.warning(":material/warning: El archivo del año anterior tiene errores, no se usará:")
-                st.dataframe(pd.DataFrame(res_ant["errores"]), use_container_width=True, hide_index=True)
-            else:
-                est_ant = armar_estados(res_ant["base"], cat_df, reg_df, cfg)
-                mes_ant = mes_corte if mes_corte in est_ant["pivot_esf_crudo"].columns else res_ant["ultimo_mes"]
-                eri_ant, esf_ant = calcular_estados(res_ant, est_ant, mes_ant, cfg)
-                st.success(f":material/check_circle: Archivo año anterior cargado: "
-                           f"**{st.session_state.get('_ant_name','')}** (corte {mes_ant.title()})")
+        st.caption("Si quieres las columnas del año anterior, cárgalo en la barra lateral (sección «Año anterior»).")
 
     c1, c2 = st.columns(2)
     with c1:
