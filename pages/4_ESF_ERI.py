@@ -11,6 +11,10 @@ st.set_page_config(
 )
 inject_css()
 
+# Esta página maneja información financiera: solo entra quien inició sesión
+from sesion import requerir_sesion
+requerir_sesion()
+
 import pandas as pd
 import plotly.graph_objects as go
 import plotly.express as px
@@ -152,6 +156,7 @@ def procesar_archivo(file_bytes: bytes):
     if errores:
         return {"errores": errores, "avisos": avisos}
     df = E.completar_columnas(df)
+    df["Mes"] = df["Mes"].map(lambda m: m if pd.isna(m) else str(m).strip().upper())   # «Enero» = «ENERO»
 
     df["Saldo Mes"] = pd.to_numeric(df["Saldo Mes"], errors="coerce").fillna(0)
     df["Grupo"] = E.normalizar_grupos(df["Grupo"])
@@ -448,7 +453,7 @@ def generar_hoja_eri(ws, empresa, nit, periodo, eri, eri_ant=None, anios=None, c
     filas_x, k = _filas_libres([19, 20], 21, len(nombres))
     S = lambda r: r + (k if r >= 21 else 0)           # base → fila real
 
-    anchos = {"A":0.9,"B":43.9,"C":6.1,"D":16.6,"E":2.6,"F":16.6,"G":9.0}
+    anchos = {"A":0.9,"B":43.9,"C":6.1,"D":20.0,"E":2.6,"F":20.0,"G":9.0}
     for col, w in anchos.items():
         ws.column_dimensions[col].width = w
     for r in range(1, 36 + k):
@@ -537,175 +542,128 @@ def generar_hoja_eri(ws, empresa, nit, periodo, eri, eri_ant=None, anios=None, c
     ws[f"B{S(31)}"].font = F(size=12)
 
 
-def generar_hoja_er_mensualizado(ws, empresa, df_eri_raw):
-    """Hoja ER MENSUALIZADO: P&L por mes con detalle de cuentas."""
-    from openpyxl.styles import PatternFill, colors
+def generar_hoja_er_mensualizado(ws, empresa, df_eri_raw, catalogo=None):
+    """Hoja ER MENSUALIZADO: estado de resultados mes a mes con el detalle de cuentas.
+
+    Los ingresos se muestran en positivo (son el saldo con el signo cambiado) y los costos y gastos también en
+    positivo (restan en los subtotales). Las columnas de cada mes son el movimiento de ese mes y ACUMULADO es la
+    suma de los meses, igual al resultado del año hasta el corte."""
+    from openpyxl.styles import PatternFill
     from openpyxl.utils import get_column_letter
 
     MESES = [m for m in MESES_ORDEN if m in df_eri_raw["Mes"].unique()]
-    MESES_ABR = [MESES_ABREV.get(m, m[:3]) for m in MESES]
-
-    # Pivots por grupo y por cuenta
+    n = len(MESES)
     df_raw = df_eri_raw.copy()
-    df_raw["Cuenta_llave"] = df_raw["Nombre cuenta"].str.strip()
+    df_raw["_cod"] = df_raw["cod"].astype(str) if "cod" in df_raw.columns else df_raw["Nombre cuenta"].astype(str)
+    nombres = (df_raw.drop_duplicates("_cod").set_index("_cod")["Nombre cuenta"].astype(str).str.strip().to_dict())
 
-    pivot_grupo = (df_raw.groupby(["Grupo","Mes"])["Saldo Mes"].sum()
+    pivot_grupo = (df_raw.groupby(["Grupo", "Mes"])["Saldo Mes"].sum()
                    .unstack(fill_value=0).reindex(columns=MESES, fill_value=0))
-    pivot_cuenta = (df_raw.groupby(["Cuenta_llave","Grupo","Mes"])["Saldo Mes"].sum()
-                    .unstack(fill_value=0).reindex(columns=MESES, fill_value=0))
-    pivot_cuenta = pivot_cuenta.reset_index()
+    pivot_cuenta = (df_raw.groupby(["_cod", "Grupo", "Mes"])["Saldo Mes"].sum()
+                    .unstack(fill_value=0).reindex(columns=MESES, fill_value=0).reset_index())
 
-    # Estilos
-    azul_osc  = PatternFill("solid", fgColor="1E3A5F")
-    azul_med  = PatternFill("solid", fgColor="2E6DA4")
-    azul_cla  = PatternFill("solid", fgColor="D6E4F0")
-    blanco    = Font(color="FFFFFF", bold=True, size=11, name="Calibri")
-    negro_b   = Font(bold=True, size=10, name="Calibri")
-    negro_n   = Font(bold=False, size=10, name="Calibri")
-    centro    = Alignment(horizontal="center", vertical="center")
-    izq       = Alignment(horizontal="left",   vertical="center")
+    azul_osc = PatternFill("solid", fgColor="1E3A5F")
+    azul_med = PatternFill("solid", fgColor="2E6DA4")
+    azul_cla = PatternFill("solid", fgColor="D6E4F0")
+    blanco = Font(color="FFFFFF", bold=True, size=11, name="Calibri")
+    negro_b = Font(bold=True, size=10, name="Calibri")
+    negro_n = Font(bold=False, size=10, name="Calibri")
+    centro = Alignment(horizontal="center", vertical="center")
+    izq = Alignment(horizontal="left", vertical="center")
 
-    def fmt_num(ws, cell):
+    def fmt_num(cell):
         cell.number_format = '#,##0_);(#,##0);0_)'
         cell.alignment = Alignment(horizontal="right", vertical="center")
 
-    # Anchos
     ws.column_dimensions["A"].width = 12
-    ws.column_dimensions["B"].width = 42
-    for i in range(len(MESES)):
-        ws.column_dimensions[get_column_letter(i+3)].width = 16
-    ws.column_dimensions[get_column_letter(len(MESES)+3)].width = 18  # ACUMULADO
+    ws.column_dimensions["B"].width = 46
+    for i in range(n):
+        ws.column_dimensions[get_column_letter(i + 3)].width = 16
+    ws.column_dimensions[get_column_letter(n + 3)].width = 18
 
-    # Fila 1 — empresa
     ws.row_dimensions[1].height = 20
-    c = ws.cell(1, 2, empresa); c.font = Font(bold=True, size=13, name="Calibri")
-
-    # Fila 2 — título con fondo azul oscuro
+    ws.cell(1, 2, empresa).font = Font(bold=True, size=13, name="Calibri")
     ws.row_dimensions[2].height = 22
-    ws.merge_cells(start_row=2, start_column=2, end_row=2,
-                   end_column=len(MESES)+3)
+    ws.merge_cells(start_row=2, start_column=2, end_row=2, end_column=n + 3)
     c = ws.cell(2, 2, "ESTADO DE RESULTADOS INTEGRAL  MENSUALIZADO - CONSOLIDADO")
     c.font = blanco; c.fill = azul_osc; c.alignment = centro
-
-    # Fila 4 — cabecera meses
     ws.row_dimensions[4].height = 18
-    ws.cell(4, 2, "").font = negro_b
-    for i, abr in enumerate(MESES_ABR):
-        c = ws.cell(4, i+3, abr.upper() + " ")
+    for i, m in enumerate(MESES):
+        c = ws.cell(4, i + 3, MESES_ABREV.get(m, m[:3]).upper() + " ")
         c.font = blanco; c.fill = azul_med; c.alignment = centro
-    c = ws.cell(4, len(MESES)+3, "ACUMULADO")
+    c = ws.cell(4, n + 3, "ACUMULADO")
     c.font = blanco; c.fill = azul_med; c.alignment = centro
 
-    # Mapeo grupos → filas del P&L
-    # (etiqueta_grupo_en_data, label_display, es_ingreso, es_subtotal_label)
-    extras_pl = [g for g in pivot_grupo.index if g not in GRUPOS_ERI]
-    ESTRUCTURA_PL = [
-        # Ingresos
-        ("INGRESOS DE ACTIVIDADES ORDINARIAS", "Ingresos de actividades ordinarias", True,  False),
-        (None, "VENTAS NETAS",                                                        True,  True),
-        (None, "Costo del servicio",                                                  False, False),
-        (None, "UTILIDAD BRUTA",                                                      True,  True),
-        # Gastos operación
-        ("GASTOS DE ADMINISTRACION",          "Gastos Administración",               False, False),
-        (None, "GASTOS DE OPERACION",                                                 False, True),
-        (None, "UTILIDAD OPERATIVA",                                                  True,  True),
-        # Otros
-        ("OTROS GASTOS",                      "Otros gastos",                        False, False),
-        ("GASTOS FINANCIEROS",                "Gastos financieros",                  False, False),
-        ("OTROS INGRESOS",                    "Otros ingresos",                      True,  False),
-        (None, "Diferencia en cambio neta",                                           True,  False),
-        *[(g, g, True, False) for g in extras_pl],
-        (None, "UTILIDAD ANTES DE IMPTOS",                                            True,  True),
-        ("PROVISION DE IMPUESTOS",            "Provisión impuesto de renta",         False, False),
-        (None, "UTILIDAD (PERDIDA) NETA",                                             True,  True),
+    def serie(g, signo):
+        """Valor de una categoría en cada mes: signo −1 para ingresos y +1 para costos y gastos."""
+        if g in pivot_grupo.index:
+            return {m: signo * float(pivot_grupo.loc[g, m]) for m in MESES}
+        return {m: 0.0 for m in MESES}
+
+    nombre = lambda g, defecto: _etiqueta(catalogo, g, defecto)
+    ING, GAD = "INGRESOS DE ACTIVIDADES ORDINARIAS", "GASTOS DE ADMINISTRACION"
+    OGA, GFI = "OTROS GASTOS", "GASTOS FINANCIEROS"
+    OIN, IFI, PRO = "OTROS INGRESOS", "INGRESOS FINANCIEROS", "PROVISION DE IMPUESTOS"
+    extras = [g for g in pivot_grupo.index if g not in GRUPOS_ERI]
+
+    ing, gad, oga, gfi = serie(ING, -1), serie(GAD, 1), serie(OGA, 1), serie(GFI, 1)
+    oin, ifi, pro = serie(OIN, -1), serie(IFI, -1), serie(PRO, 1)
+    ext = {g: serie(g, -1) for g in extras}                 # extras: positivo = ingreso, negativo = gasto
+    costo = {m: 0.0 for m in MESES}
+    ub = {m: ing[m] - costo[m] for m in MESES}
+    uop = {m: ub[m] - gad[m] for m in MESES}
+    uai = {m: uop[m] - oga[m] - gfi[m] + oin[m] + ifi[m] + sum(ext[g][m] for g in extras) for m in MESES}
+    unet = {m: uai[m] - pro[m] for m in MESES}
+
+    # (categoría o None, etiqueta, valores por mes, es_subtotal, con detalle de cuentas, signo del detalle)
+    estructura = [
+        (ING, nombre(ING, "Ingresos de actividades ordinarias"), ing, False, True, -1),
+        (None, "VENTAS NETAS", ing, True, False, 0),
+        (None, "Costo del servicio", costo, False, False, 0),
+        (None, "UTILIDAD BRUTA", ub, True, False, 0),
+        (GAD, nombre(GAD, "Gastos Administración"), gad, False, True, 1),
+        (None, "GASTOS DE OPERACION", gad, True, False, 0),
+        (None, "UTILIDAD OPERATIVA", uop, True, False, 0),
+        (OGA, nombre(OGA, "Otros gastos"), oga, False, True, 1),
+        (GFI, nombre(GFI, "Gastos financieros"), gfi, False, True, 1),
+        (OIN, nombre(OIN, "Otros ingresos"), oin, False, True, -1),
+        (IFI, nombre(IFI, "Ingresos financieros"), ifi, False, True, -1),
+        (None, "Diferencia en cambio neta", {m: 0.0 for m in MESES}, False, False, 0),
+        *[(g, g + " (ingreso +, gasto −)", ext[g], False, True, -1) for g in extras],
+        (None, "UTILIDAD ANTES DE IMPTOS", uai, True, False, 0),
+        (PRO, nombre(PRO, "Provisión impuesto de renta"), pro, False, True, 1),
+        (None, "UTILIDAD (PERDIDA) NETA", unet, True, False, 0),
     ]
 
-    # Precalcular acumulados por grupo
-    def gacc(g):
-        if g in pivot_grupo.index:
-            return {m: pivot_grupo.loc[g, m] for m in MESES}
-        return {m: 0 for m in MESES}
-
-    ing_m   = gacc("INGRESOS DE ACTIVIDADES ORDINARIAS")
-    gto_m   = gacc("GASTOS DE ADMINISTRACION")
-    otrg_m  = gacc("OTROS GASTOS")
-    gfin_m  = gacc("GASTOS FINANCIEROS")
-    oing_m  = gacc("OTROS INGRESOS")
-    prov_m  = gacc("PROVISION DE IMPUESTOS")
-
-    def ub(m):   return ing_m[m]
-    def uop(m):  return ing_m[m] - abs(gto_m[m])
-    def uai(m):  return (uop(m) - abs(otrg_m[m]) - abs(gfin_m[m]) + abs(oing_m[m])
-                         - sum(pivot_grupo.loc[g, m] for g in extras_pl))
-    def unet(m): return uai(m) - abs(prov_m[m])
-
-    subtotales = {
-        "VENTAS NETAS":           {m: ing_m[m]  for m in MESES},
-        "Costo del servicio":     {m: 0          for m in MESES},
-        "UTILIDAD BRUTA":         {m: ub(m)      for m in MESES},
-        "GASTOS DE OPERACION":    {m: abs(gto_m[m]) for m in MESES},
-        "UTILIDAD OPERATIVA":     {m: uop(m)     for m in MESES},
-        "Diferencia en cambio neta": {m: 0        for m in MESES},
-        "UTILIDAD ANTES DE IMPTOS":  {m: uai(m)  for m in MESES},
-        "UTILIDAD (PERDIDA) NETA":   {m: unet(m) for m in MESES},
-    }
+    def escribir(fila, vals, fuente, relleno=None):
+        for i, m in enumerate(MESES):
+            cell = ws.cell(fila, i + 3, vals[m])
+            fmt_num(cell); cell.font = fuente
+            if relleno: cell.fill = relleno
+        cell = ws.cell(fila, n + 3, sum(vals.values()))
+        fmt_num(cell); cell.font = fuente
+        if relleno: cell.fill = relleno
 
     fila = 5
-    for grupo_key, label, es_ing, es_sub in ESTRUCTURA_PL:
+    for grupo, etiqueta, vals, es_sub, con_detalle, signo in estructura:
         ws.row_dimensions[fila].height = 16
-
         if es_sub:
-            # Fila subtotal — fondo azul claro + negrita
-            c = ws.cell(fila, 2, label); c.font = negro_b; c.fill = azul_cla
-            vals = subtotales.get(label, {m: 0 for m in MESES})
-            for i, m in enumerate(MESES):
-                cell = ws.cell(fila, i+3, vals[m])
-                cell.fill = azul_cla; fmt_num(ws, cell); cell.font = negro_b
-            acum = sum(vals.values())
-            cell = ws.cell(fila, len(MESES)+3, acum)
-            cell.fill = azul_cla; fmt_num(ws, cell); cell.font = negro_b
+            c = ws.cell(fila, 2, etiqueta); c.font = negro_b; c.fill = azul_cla
+            escribir(fila, vals, negro_b, azul_cla)
             fila += 1
-
-            # Filas de detalle de cuentas del grupo anterior
-            if grupo_key is None and es_sub:
-                pass  # subtotales sin grupo no tienen detalle
-        else:
-            if grupo_key and grupo_key in pivot_grupo.index:
-                # Fila de grupo (encabezado)
-                c = ws.cell(fila, 2, label); c.font = negro_n
-                vals = {m: pivot_grupo.loc[grupo_key, m] for m in MESES}
-                for i, m in enumerate(MESES):
-                    cell = ws.cell(fila, i+3, abs(vals[m]))
-                    fmt_num(ws, cell); cell.font = negro_n
-                acum = sum(abs(v) for v in vals.values())
-                cell = ws.cell(fila, len(MESES)+3, acum)
-                fmt_num(ws, cell); cell.font = negro_n
+            continue
+        ws.cell(fila, 2, etiqueta).font = negro_n
+        escribir(fila, vals, negro_n)
+        fila += 1
+        if con_detalle and grupo in pivot_grupo.index:
+            for _, cr in pivot_cuenta[pivot_cuenta["Grupo"] == grupo].iterrows():
+                ws.row_dimensions[fila].height = 15
+                c = ws.cell(fila, 2, "          " + f"{cr['_cod']}  {nombres.get(cr['_cod'], '')}".strip())
+                c.font = negro_n; c.alignment = izq
+                escribir(fila, {m: signo * float(cr[m]) if m in cr.index else 0.0 for m in MESES}, negro_n)
                 fila += 1
 
-                # Cuentas detalle
-                cuentas_grp = pivot_cuenta[pivot_cuenta["Grupo"] == grupo_key]
-                for _, cr in cuentas_grp.iterrows():
-                    ws.row_dimensions[fila].height = 15
-                    lbl = "          " + str(cr["Cuenta_llave"])
-                    c = ws.cell(fila, 2, lbl); c.font = negro_n; c.alignment = izq
-                    for i, m in enumerate(MESES):
-                        v = cr[m] if m in cr.index else 0
-                        cell = ws.cell(fila, i+3, abs(v))
-                        fmt_num(ws, cell); cell.font = negro_n
-                    acum_c = sum(abs(cr[m]) for m in MESES if m in cr.index)
-                    cell = ws.cell(fila, len(MESES)+3, acum_c)
-                    fmt_num(ws, cell); cell.font = negro_n
-                    fila += 1
-            else:
-                # Fila sin datos (ej. Costo del servicio, Diferencia en cambio)
-                c = ws.cell(fila, 2, label); c.font = negro_n
-                for i in range(len(MESES)+1):
-                    cell = ws.cell(fila, i+3, 0)
-                    fmt_num(ws, cell); cell.font = negro_n
-                fila += 1
-
-    # Autofilter en fila 4
-    ws.auto_filter.ref = f"B4:{get_column_letter(len(MESES)+3)}4"
+    ws.auto_filter.ref = f"B4:{get_column_letter(n + 3)}4"
 
 
 def generar_hoja_consol(ws, empresa, df_eri_raw, grupos=None):
@@ -957,7 +915,7 @@ def generar_hoja_anexo(ws, df_raw_src, titulo, es_pivot=True, grupos_orden=None,
         piv_cta = (df.groupby(["_cuenta", "Grupo", "Mes"])["Saldo Mes"].sum()
                    .unstack(fill_value=0).reindex(columns=MESES, fill_value=0).reset_index())
         # Pivot tercero: Tercero × Mes (clave = Nit + Nombre tercero)
-        df["_tercero"] = df["Nit"].astype(str).str.strip() + "  " + df["Nombre tercero"].fillna("").str.strip()
+        df["_tercero"] = df["Nit"].astype(str).str.strip() + "  " + df["Nombre tercero"].fillna("").astype(str).str.strip()
         piv_ter = (df.groupby(["_tercero", "_cuenta", "Grupo", "Mes"])["Saldo Mes"].sum()
                    .unstack(fill_value=0).reindex(columns=MESES, fill_value=0).reset_index())
 
@@ -1100,7 +1058,7 @@ def generar_excel_eeff(empresa, nit, periodo, esf, eri, pivot_eri, df_eri_raw, d
     generar_hoja_anexo(wb.create_sheet("ANEXO ERI"), df_eri_raw,
                        titulo="ANEXO ERI — MOVIMIENTOS MENSUALES POR GRUPO", es_pivot=True,
                        grupos_orden=grupos_eri or GRUPOS_ERI, etiquetas=etiquetas)
-    generar_hoja_er_mensualizado(wb.create_sheet("ER MENSUALIZADO"), empresa, df_eri_raw)
+    generar_hoja_er_mensualizado(wb.create_sheet("ER MENSUALIZADO"), empresa, df_eri_raw, catalogo)
     generar_hoja_consol(wb.create_sheet("CONSOL"), empresa, df_eri_raw, grupos_eri)
 
     buf = BytesIO()
@@ -1174,34 +1132,97 @@ def agregar_reglas(reg_actual, pares):
 def formulario_regla(clave, opciones, cat_actual, reg_actual):
     """Agrega un código a una categoría sin salir de la pestaña. Se guarda en la pestaña Categorías."""
     NUEVA = "Crear una categoría nueva…"
+    k = f"{clave}_{st.session_state['cfg_ver']}"      # al agregar, el número cambia y los campos quedan vacíos
     with st.expander(":material/add_circle: Agregar un código a una categoría (o crear una categoría)"):
-        c1, c2 = st.columns([1, 2])
-        cod = c1.text_input("Código de la cuenta (o su inicio)", key=f"qa_cod_{clave}", placeholder="Ej.: 11")
-        cat = c2.selectbox("Categoría", [NUEVA] + opciones, index=1 if opciones else 0, key=f"qa_cat_{clave}")
+        c1, c2 = st.columns([3, 2])
+        opciones_cuenta = [f"{r['Código']} · {r['Cuenta']}" for _, r in mapa.iterrows()]
+        cuenta = c1.selectbox("Cuenta (escribe el código o el nombre para buscarla)", opciones_cuenta, index=None,
+                              placeholder="Ej.: 42554001 o parte del nombre", key=f"qa_cod_{k}")
+        cod = cuenta.split(" · ")[0] if cuenta else ""
+        cat = c2.selectbox("Categoría", [NUEVA] + opciones, index=None, placeholder="Elige la categoría", key=f"qa_cat_{k}")
         nueva_fila = None
         if cat == NUEVA:
             n1, n2 = st.columns([2, 2])
-            nombre = n1.text_input("Nombre de la categoría nueva", key=f"qa_nom_{clave}")
-            secc = n2.selectbox("Sección donde aparece", list(E.SECCIONES), key=f"qa_sec_{clave}")
+            nombre = n1.text_input("Nombre de la categoría nueva", key=f"qa_nom_{k}")
+            secc = n2.selectbox("Sección donde aparece", list(E.SECCIONES), key=f"qa_sec_{k}")
             nueva_fila = {"Categoría": nombre.strip(), "Estado": E.SECCIONES[secc][0], "Sección": secc}
         st.caption("La suma sale del **código**: la categoría toma esa cuenta y todo lo que cuelga de ella; si el total "
                    "de la cuenta es mayor que su detalle, la diferencia también se suma.")
-        if st.button("Agregar", key=f"qa_btn_{clave}", type="primary"):
+        if st.button("Agregar", key=f"qa_btn_{k}", type="primary"):
             codigo = "".join(ch for ch in cod if ch.isdigit())
             destino = nueva_fila["Categoría"] if nueva_fila else cat
             if not codigo:
-                st.error("Escribe el código de la cuenta (solo números).")
+                st.error("Elige la cuenta.")
             elif not destino:
-                st.error("Escribe el nombre de la categoría nueva.")
+                st.error("Elige la categoría" + (" o escribe el nombre de la nueva." if cat == NUEVA else "."))
             else:
                 nuevas_cat = (pd.concat([cat_actual, pd.DataFrame([nueva_fila])], ignore_index=True)
                               if nueva_fila else cat_actual)
+                st.session_state["_toast"] = f"Se agregó la regla: código {codigo} → {destino}."
                 aplicar_config({"cat": nuevas_cat, "reg": agregar_reglas(reg_actual, [(codigo, destino)])})
+        # Si alguna regla no se pudo usar (código que no existe, etc.), se dice aquí mismo
+        for aviso in est["avisos"]:
+            st.warning(f":material/warning: {aviso}")
+
+
+def resolver_desconocidas(clave):
+    """Muestra las categorías que trae el archivo y el programa no conoce, y deja decidir qué hacer con cada una:
+    usarla como otro nombre de una categoría que ya existe, o crearla como categoría nueva."""
+    if not grupos_desconocidos:
+        return
+    cat_ = est["catalogo"]
+    k = f"{clave}_{st.session_state['cfg_ver']}"
+    md("**Categorías que trae el archivo y el programa no conoce**")
+    st.caption("Sus cuentas no entran en ningún estado, y por eso los totales de activos y pasivos no cuadran. "
+               "Para cada una elige qué es: otro nombre de una categoría que ya existe, o una categoría nueva "
+               "(indica en qué sección va).")
+    opciones = {"— elegir —": None}
+    for n in sorted((n for n, d in cat_.items() if d["base"]), key=lambda n: n.strip().upper()):
+        opciones[f"Igual a: {E.rotulo(n, cat_)}"] = ("alias", n)
+    for secc, (estado, _lado) in E.SECCIONES.items():
+        opciones[f"Categoría nueva en {secc} ({estado})"] = ("nueva", secc)
+    etiquetas = list(opciones)
+    with st.form(f"form_desc_{k}"):
+        elegidas = {}
+        for i, a in enumerate(grupos_desconocidos):
+            sug, _r = E.sugerir_equivalente(a["grupo"], cat_)
+            idx = etiquetas.index(f"Igual a: {E.rotulo(sug, cat_)}") if sug else 0
+            with st.container(border=True):
+                izq, der = st.columns([2, 3], vertical_alignment="center")
+                importe = I.formato(a["importe"], "cop").replace("$", "\\$")
+                izq.markdown(f"**{a['grupo'].strip().title()}**")
+                izq.caption(f"{a['filas']} filas · {importe}" + ("  ·  hay una equivalente sugerida" if sug else ""))
+                elegidas[a["grupo"]] = der.selectbox("¿Qué es?", etiquetas, index=idx, key=f"desc_{k}_{i}",
+                                                     label_visibility="collapsed")
+        enviar = st.form_submit_button("Aplicar", type="primary")
+    if enviar:
+        cur = st.session_state["cfg_cur"]
+        base_t, cat_t = cur["base"].copy(), cur["cat"].copy()
+        hechas = 0
+        for grupo, etiqueta in elegidas.items():
+            decision = opciones[etiqueta]
+            if not decision:
+                continue
+            if decision[0] == "alias":
+                fila = base_t["Categoría"].map(E._clave_grupo) == E._clave_grupo(decision[1])
+                previo = E._txt(base_t.loc[fila, "Nombre en el archivo (alias)"].iloc[0])
+                base_t.loc[fila, "Nombre en el archivo (alias)"] = (previo + "; " if previo else "") + grupo.strip()
+            else:
+                cat_t = pd.concat([cat_t, pd.DataFrame([{"Categoría": grupo.strip(), "Estado": E.SECCIONES[decision[1]][0],
+                                                         "Sección": decision[1]}])], ignore_index=True)
+            hechas += 1
+        if hechas:
+            st.session_state["_toast"] = f"Se resolvieron {hechas} categoría(s) del archivo."
+            aplicar_config({"base": base_t, "cat": cat_t})
+        else:
+            st.info("No elegiste ninguna opción.")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 # UI
 # ══════════════════════════════════════════════════════════════════════════════
+if "_toast" in st.session_state:
+    st.toast(st.session_state.pop("_toast"), icon=":material/check_circle:")
 page_header('Anexos EEFF – ERI y ESF', 'Genera los estados financieros formateados (ESF y ERI) desde la hoja <strong>terceros_</strong>', 'bar-chart')
 
 md('<p class="section-title">[[folder]] Archivo Excel de Anexos EEFF</p>', unsafe_allow_html=True)
@@ -1213,6 +1234,9 @@ if not uploaded:
     st.stop()
 
 file_bytes = uploaded.read()
+if st.session_state.get("_archivo_modo") != (uploaded.name, len(file_bytes)):      # archivo nuevo: vuelve a detectar solo
+    st.session_state["_archivo_modo"] = (uploaded.name, len(file_bytes))
+    st.session_state["modo_resultados"] = E.MODO_AUTO
 res = procesar_archivo(file_bytes)
 
 if res["errores"]:
@@ -1255,6 +1279,11 @@ with st.sidebar:
                             key=f"periodo_{mes_corte}_{anio}")
     tolerancia = st.number_input("Tolerancia de las validaciones ($)", min_value=0.0, value=2.0, step=1.0,
                                  help="Diferencias hasta este valor se consideran cuadradas (redondeos).")
+    modo_res = st.selectbox(
+        "Cifras de resultados del archivo", E.MODOS_RESULTADOS, key="modo_resultados",
+        help="Ingresos y gastos pueden venir de dos formas: el movimiento de cada mes, o el acumulado del año hasta "
+             "ese mes. Si no estás seguro, deja «Detectar automáticamente».")
+    zona_modo = st.container()
 
     st.divider()
     md("**:material/history: Año anterior** *(opcional)*")
@@ -1337,7 +1366,7 @@ with tab_cat:
     )
     # el catálogo para los desplegables usa también los nombres alias/base que se editan más abajo
     catalogo_ui, _av_ui = E.catalogo_categorias(cat_df)
-    opciones_cat = [n.strip() for n in catalogo_ui]
+    opciones_cat = E.opciones_rotuladas(catalogo_ui)      # alfabético, con (ESF) o (ERI)
 
     md("**2. Reglas: qué cuentas van a qué categoría**")
     st.caption("Escribe el código de la cuenta (o el inicio del código) y elige la categoría. Ejemplo: "
@@ -1413,8 +1442,24 @@ with tab_cat:
             st.error(f":material/cancel: No se pudo leer la configuración: {ex}")
 
 cfg, _av_cfg = E.preparar_config(pat_df, val_df, base_df)
+# Si el archivo trae las cifras de resultados acumuladas, se pasan a movimientos de cada mes (todo lo demás
+# trabaja con movimientos). El resultado del año queda igual al del último mes.
+base, info_res = E.normalizar_resultados(base, cfg["val"]["resultado"], modo_res)
+res = dict(res, base=base)
+with zona_modo:
+    if info_res["acumulado"]:
+        st.caption(":material/info: Cada mes del archivo trae el **acumulado del año**"
+                   + (f" (detectado en el {info_res['proporcion']:.0%} de {info_res['cuentas']} cuentas de resultados)"
+                      if info_res["modo"] == E.MODO_AUTO else " (lo indicaste tú)")
+                   + ". Se convirtió a movimientos de cada mes; el resultado del año es el del último mes.")
+    elif info_res["proporcion"] is not None:
+        st.caption(":material/info: Cada mes del archivo trae su **movimiento**"
+                   + (f" (solo el {info_res['proporcion']:.0%} de las cuentas crece mes a mes)"
+                      if info_res["modo"] == E.MODO_AUTO else " (lo indicaste tú)")
+                   + "; el resultado del año es la suma de los meses.")
 est = armar_estados(base, cat_df, reg_df, cfg)
 df_eri_raw, pivot_eri = est["df_eri_raw"], est["pivot_eri"]
+df_eri_raw = df_eri_raw[df_eri_raw["Mes"].isin(E.meses_hasta(mes_corte))]     # el Excel de resultados llega hasta el corte
 df_esf_raw, pivot_esf = est["df_esf_raw"], est["pivot_esf"]
 G_ERI, G_ESF_ACT, G_ESF_PAS = est["grupos"]["eri"], est["grupos"]["activo"], est["grupos"]["pasivo"]
 G_ESF = G_ESF_ACT + G_ESF_PAS
@@ -1430,12 +1475,26 @@ with zona_ant:
         eri_ant, esf_ant = calcular_anterior_auto(res, cat_df, reg_df, cfg)
         ant_ctx = {"esf": esf_ant, "eri": eri_ant, "base": res["base_ant"], "mes": None}
         st.success(":material/check_circle: Año anterior detectado en el mismo archivo.")
+        # ¿El bloque «año anterior» es idéntico a un solo mes? Entonces quizá no trae el acumulado que se espera.
+        _res = [c for c in cfg["val"]["resultado"]]
+        def _por_cuenta(df):
+            d = df[df["cod"].map(lambda c: any(c.startswith(r) for r in _res))]
+            return d.groupby("cod")["Saldo Mes"].sum().round(0)
+        _ant = _por_cuenta(res["base_ant"])
+        _primer = next((m for m in E.MESES_ORDEN if m in set(res["base"]["Mes"])), None)
+        if _primer and len(_ant) >= 3:
+            _uno = _por_cuenta(res["base"][res["base"]["Mes"] == _primer])
+            if _ant.index.equals(_uno.index) and (_ant - _uno).abs().max() < 1:
+                st.warning(f"Las cifras de resultados del año anterior son iguales a las de {_primer.title()}. Si deberían "
+                           "ser el acumulado hasta el mes de corte, revisa ese bloque del archivo o carga el Anexo del "
+                           "año anterior en «Año anterior».")
     elif "_ant_bytes" in st.session_state:
         res_ant = procesar_archivo(st.session_state["_ant_bytes"])
         if res_ant["errores"]:
             st.warning(":material/warning: El archivo del año anterior tiene errores y no se usará:")
             st.dataframe(pd.DataFrame(res_ant["errores"]), use_container_width=True, hide_index=True)
         else:
+            res_ant = dict(res_ant, base=E.normalizar_resultados(res_ant["base"], cfg["val"]["resultado"])[0])   # el año anterior se detecta por separado
             est_ant = armar_estados(res_ant["base"], cat_df, reg_df, cfg)
             mes_ant = mes_corte if mes_corte in est_ant["pivot_esf_crudo"].columns else res_ant["ultimo_mes"]
             eri_ant, esf_ant = calcular_estados(res_ant, est_ant, mes_ant, cfg)
@@ -1447,6 +1506,11 @@ descuadres = calcular_descuadres(base, tolerancia, mes_corte, cfg)
 hay_dif = any(v["estado"] == "Diferencia" for v in validaciones)
 sin_cat = E.sin_categoria(base, est["reglas_aplicadas"], mes_corte, cfg)
 grupos_desconocidos = E.avisos_grupos(base, est["catalogo"])
+_al_corte = {d["grupo"].strip(): d for d in E.desconocidas_al_corte(base, est["catalogo"], mes_corte, cfg)}
+for _a in grupos_desconocidos:                      # el importe que se muestra es el del corte, no el de todos los meses
+    _d = _al_corte.get(str(_a["grupo"]).strip())
+    if _d:
+        _a["importe"] = _d["activo"] + _d["pasivo"] + _d["resultado"]
 sin_grupo_en_archivo = base["Grupo"].notna().sum() == 0
 
 with zona_aviso:
@@ -1513,6 +1577,7 @@ with zona_mapa:
             if not pares:
                 st.info("No elegiste ninguna categoría nueva.")
             else:
+                st.session_state["_toast"] = f"Se aplicaron {len(pares)} regla(s) del mapa de cuentas."
                 aplicar_config({"reg": agregar_reglas(reg_df, pares)})
     with h2:
         md("**O asignar todas las cuentas de la vista a**")
@@ -1527,21 +1592,16 @@ with zona_mapa:
 with zona_cat:
     for aviso in est["avisos"] + _av_ui + _av_cfg:
         st.warning(f":material/warning: {aviso}")
-    if grupos_desconocidos:
-        md("**Categorías que trae el archivo y el programa no conoce** *(sus filas no entran en ningún estado)*")
-        st.dataframe(pd.DataFrame(grupos_desconocidos).rename(
-            columns={"grupo": "Categoría en el archivo", "filas": "Filas", "importe": "Importe"}),
-            hide_index=True, use_container_width=True)
-        st.caption("Agrégalas en «Categorías adicionales» con el mismo nombre, o ponlas como «Nombre en el archivo» "
-                   "de una categoría que ya exista (en el apartado Avanzado).")
+    resolver_desconocidas("cat")
     md("**Cuentas con saldo que no están en ninguna categoría**")
     if sin_cat.empty:
         st.success(":material/check_circle: Todas las cuentas con saldo pertenecen a una categoría.")
     else:
-        st.caption(f"Al corte de {mes_corte.title()}. Asígnalas en el mapa o con una regla; mientras no lo hagas, "
-                   "no entran en el ESF ni en el ERI.")
+        st.caption(f"Al corte de {mes_corte.title()}, ordenadas por código (puedes ordenar por otra columna haciendo "
+                   "clic en su título). Asígnalas en el mapa o con una regla; mientras no lo hagas, no entran en el ESF "
+                   "ni en el ERI.")
         st.dataframe(sin_cat.style.format({"Valor al corte": "{:,.2f}"}), hide_index=True,
-                     use_container_width=True, height=min(60 + 36 * len(sin_cat), 400))
+                     use_container_width=True, height=min(40 + 35 * len(sin_cat), 400))
 
 # ══════════════════════════════════════════════════════════════════════════════
 # TAB ERI
@@ -1719,14 +1779,29 @@ with tab_val:
         tabla[col] = tabla[col].apply(lambda x: "-" if x is None or pd.isna(x) else f"{x:,.2f}")
     st.dataframe(tabla, use_container_width=True, hide_index=True)
 
-    if hay_dif or len(sin_cat):
+    if hay_dif or len(sin_cat) or grupos_desconocidos:
         md('<p class="section-title">[[search]] ¿Falta sumar algo?</p>', unsafe_allow_html=True)
         st.caption("Si un total no cuadra, puede ser porque una cuenta no está en ninguna categoría o porque a una "
                    "categoría le falta sumar una cuenta. Se arregla con un código y una categoría:")
+        resumen_c, detalle_c = E.conciliar(base, mes_corte, validaciones, sin_cat, est["catalogo"], cfg, est["reglas_aplicadas"])
+        if len(resumen_c):
+            md("**De dónde sale cada diferencia**")
+            st.caption("Cuánto falta para igualar al Anexo y qué cuentas lo explican. El importe ya viene con el signo "
+                       "con el que entra al total.")
+            fm = {c: "{:,.2f}" for c in ("Falta sumar", "Explicado por las cuentas", "Sin explicar")}
+            st.dataframe(resumen_c.style.format(fm), hide_index=True, use_container_width=True)
+            if len(detalle_c):
+                st.dataframe(detalle_c.style.format({"Importe": "{:,.2f}"}), hide_index=True,
+                             use_container_width=True, height=min(40 + 35 * len(detalle_c), 380))
+            if (resumen_c["Sin explicar"].abs() > max(tolerancia, 1.0)).any():
+                st.warning("Una parte de la diferencia no se pudo atribuir a cuentas concretas. Revisa las reglas que "
+                           "cambiaste o los códigos de las validaciones.")
+        resolver_desconocidas("val")
         if len(sin_cat):
+            md("**Cuentas con saldo que no están en ninguna categoría** *(ordenadas por código)*")
             st.dataframe(sin_cat.style.format({"Valor al corte": "{:,.2f}"}), hide_index=True,
-                         use_container_width=True, height=min(60 + 36 * len(sin_cat), 300))
-        else:
+                         use_container_width=True, height=min(40 + 35 * len(sin_cat), 300))
+        elif not grupos_desconocidos:
             st.info("Ninguna cuenta con saldo está fuera de las categorías. Si aun así no cuadra, la diferencia "
                     "viene de que el total de una cuenta no coincide con su detalle (ver la tabla de abajo): "
                     "agrega el código de esa cuenta a su categoría y la diferencia se suma.")
@@ -1743,7 +1818,7 @@ with tab_val:
         d = descuadres[descuadres["Afecta"].isin(["ERI", "ESF del corte"])] if solo_corte else descuadres
         st.dataframe(d.style.format({"Total en el Anexo": "{:,.2f}", "Suma del detalle": "{:,.2f}",
                                      "Diferencia": "{:,.2f}"}),
-                     use_container_width=True, hide_index=True, height=min(60 + 36 * len(d), 450))
+                     use_container_width=True, hide_index=True, height=min(40 + 35 * len(d), 450))
 
 # ══════════════════════════════════════════════════════════════════════════════
 # TABS INDICADORES E INFORME GERENCIAL

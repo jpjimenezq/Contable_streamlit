@@ -9,6 +9,7 @@ Convenciones del archivo de Anexos (comprobadas con el caso de diciembre de 2025
   patrimonio = −saldo, y cada línea del ERI = −saldo (ingresos positivos, gastos negativos).
 """
 import calendar
+import difflib
 import re
 import datetime
 from collections import defaultdict
@@ -159,6 +160,14 @@ def validar_entrada(df: pd.DataFrame):
     if len(mal) > 20:
         errores.append({"fila": None, "columna": "Saldo Mes",
                         "motivo": f"Hay {len(mal) - 20} importes inválidos más"})
+
+    # Códigos que no son números: se ignoran
+    cod_txt = codigo_texto(df["Codigo"])
+    raros_cod = df[(cod_txt == "") & numero.fillna(0).ne(0)]
+    if len(raros_cod):
+        avisos.append({"fila": int(raros_cod.index[0]) + 2, "columna": "Codigo",
+                       "motivo": f"{len(raros_cod)} fila(s) con importe tienen un código vacío o que no es número y no se "
+                                 "usarán (por ejemplo, una fila de totales)."})
 
     # Meses
     mes = df["Mes"].astype(str).str.strip().str.upper()
@@ -433,6 +442,7 @@ def reglas_validas(reglas, catalogo, cfg=None):
         if not cod:
             avisos.append(f"Regla sin código (categoría «{nombre}»); se ignoró.")
             continue
+        nombre = re.sub(r"\s*\((ESF|ERI)\)\s*$", "", nombre)      # las listas muestran «Nombre (ESF)»
         cat = canon.get(_clave_grupo(nombre))
         if cat is None:
             avisos.append(f"Regla {cod}: la categoría «{nombre}» no existe; se ignoró.")
@@ -569,15 +579,63 @@ def construir_estados(base: pd.DataFrame, categorias=None, reglas=None, cfg=None
             "reglas_aplicadas": pares, "avisos": av1 + av2 + av3, "unidades": unidades}
 
 
-def avisos_grupos(base: pd.DataFrame, catalogo: dict) -> list:
-    """Grupos escritos en el archivo que el programa no conoce: sus filas no entran en ningún estado."""
+# Nombres de categorías del patrimonio: el patrimonio se arma por código de cuenta, así que no necesitan categoría
+_PREFIJOS_PATRIMONIO = ("CAPITAL", "SUPERAVIT", "SUPERÁVIT", "RESERVA", "UTILIDAD O PERDIDA", "UTILIDAD O PÉRDIDA",
+                        "UTILIDAD DEL", "UTILIDADES", "RESULTADO DEL EJERCICIO", "RESULTADOS DE EJERCICIOS",
+                        "GANANCIAS ACUMULADAS", "PERDIDAS ACUMULADAS", "PATRIMONIO")
+
+
+def es_grupo_patrimonio(nombre) -> bool:
+    return _clave_grupo(nombre).startswith(_PREFIJOS_PATRIMONIO)
+
+
+def avisos_grupos(base: pd.DataFrame, catalogo: dict, incluir_patrimonio: bool = False) -> list:
+    """Grupos escritos en el archivo que el programa no conoce: sus filas no entran en ningún estado.
+    Los del patrimonio se omiten (se arman por código) salvo que se pidan."""
     conocidos = set(_canon(catalogo))
     g = base[base["Grupo"].notna()]
     g = g[~g["Grupo"].map(_clave_grupo).isin(conocidos) & (g["Grupo"].astype(str).str.strip() != "")]
     out = []
     for nombre, f in g.groupby("Grupo"):
+        if es_grupo_patrimonio(nombre) and not incluir_patrimonio:
+            continue
         out.append({"grupo": nombre, "filas": len(f), "importe": float(f["Saldo Mes"].sum())})
     return out
+
+
+def sugerir_equivalente(nombre: str, catalogo: dict, minimo: float = 0.8):
+    """Categoría que trae el programa y que parece ser la misma que un nombre del archivo, o None.
+
+    Solo se sugiere cuando uno de los nombres tiene las mismas palabras que el otro más alguna adicional
+    (por ejemplo, sin la palabra CORRIENTES) y esa diferencia no es un «NO»: «Otros pasivos financieros» y
+    «Otros pasivos NO financieros» son cosas distintas. Siempre la confirma el usuario."""
+    def subsecuencia(corta, larga):          # las palabras de la corta aparecen en la larga y en el mismo orden
+        it = iter(larga)
+        return all(p in it for p in corta)
+
+    a = _clave_grupo(nombre).split()
+    mejor, puntaje = None, 0.0
+    for n, d in catalogo.items():
+        if not d["base"]:
+            continue
+        b = _clave_grupo(n).split()
+        corta, larga = (a, b) if len(a) <= len(b) else (b, a)
+        if not subsecuencia(corta, larga) or "NO" in (set(a) ^ set(b)):
+            continue
+        r = difflib.SequenceMatcher(None, _clave_grupo(nombre), _clave_grupo(n)).ratio()
+        if r > puntaje:
+            mejor, puntaje = n, r
+    return (mejor, puntaje) if puntaje >= minimo else (None, puntaje)
+
+
+def rotulo(nombre: str, catalogo: dict) -> str:
+    """«Nombre (ESF)» o «Nombre (ERI)»: así se muestran las categorías en las listas."""
+    return f"{nombre.strip()} ({catalogo[nombre]['estado']})"
+
+
+def opciones_rotuladas(catalogo: dict) -> list:
+    """Todas las categorías en orden alfabético, cada una con su (ESF) o (ERI)."""
+    return [rotulo(n, catalogo) for n in sorted(catalogo, key=lambda n: _clave_grupo(n))]
 
 
 def asignacion_actual(base: pd.DataFrame) -> pd.DataFrame:
@@ -626,9 +684,7 @@ def sin_categoria(base: pd.DataFrame, reglas: list, mes: str, cfg=None) -> pd.Da
         filas.append({"Código": cod, "Cuenta": str(g["Nombre cuenta"].iloc[0]).strip(),
                       "Estado": estado, "Valor al corte": valor})
     out = pd.DataFrame(filas, columns=["Código", "Cuenta", "Estado", "Valor al corte"])
-    if out.empty:
-        return out
-    return out.reindex(out["Valor al corte"].abs().sort_values(ascending=False).index).reset_index(drop=True)
+    return out.sort_values("Código").reset_index(drop=True)
 
 
 # Sugerencia para empezar cuando el archivo no trae categorías. Sale de cómo viene asignado el Anexo de
@@ -705,6 +761,188 @@ def mapa_cuentas(base: pd.DataFrame, unidades: list, mes: str, cfg=None) -> pd.D
                       "Categoría actual": cat,
                       "Saldo al corte": float((saldo_eri if es_eri else saldo_esf).get(cod, 0.0))})
     return pd.DataFrame(filas, columns=["Código", "Cuenta", "Nivel", "Estado", "Categoría actual", "Saldo al corte"])
+
+
+# ── Cifras de resultados: movimiento de cada mes o acumulado del año ──────────────────────────────
+# El saldo del balance siempre es el del cierre de cada mes. En las cuentas de resultados (ingresos, gastos,
+# costos) cada empresa o sistema contable entrega una de dos cosas en «Saldo Mes»:
+#   - el movimiento de ese mes (para el año se suman los meses), o
+#   - el acumulado del año hasta ese mes (el año es el valor del último mes).
+# Todo el programa trabaja con movimientos; si el archivo trae acumulados se convierten aquí.
+MODO_AUTO = "Detectar automáticamente"
+MODO_MOVIMIENTO = "Cada mes trae solo su movimiento"
+MODO_ACUMULADO = "Cada mes trae el acumulado del año"
+MODOS_RESULTADOS = [MODO_AUTO, MODO_MOVIMIENTO, MODO_ACUMULADO]
+
+
+def _es_de_resultados(cod: str, codigos) -> bool:
+    return bool(cod) and any(cod.startswith(c) for c in codigos)
+
+
+def detectar_acumulado(base: pd.DataFrame, codigos_resultado, umbral: float = 0.8):
+    """(es_acumulado, proporción, cuentas revisadas). Un acumulado nunca disminuye de un mes al siguiente;
+    un movimiento sube y baja. Se mira la fila de total de cada cuenta de resultados."""
+    b = base[base["cod"].map(lambda c: _es_de_resultados(c, codigos_resultado)) & base["Mes"].isin(MESES_ORDEN)]
+    if b.empty:
+        return False, None, 0
+    totales = b[b["Nit"].isna()]
+    usar = totales if not totales.empty else b
+    p = usar.pivot_table(index="cod", columns="Mes", values="Saldo Mes", aggfunc="sum")
+    meses = [m for m in MESES_ORDEN if m in p.columns]
+    if len(meses) < 2:
+        return False, None, 0
+    ok = tot = 0
+    for _, fila in p[meses].iterrows():
+        v = [x for x in fila.tolist() if pd.notna(x) and abs(x) > 1e-9]
+        if len(v) < 2:
+            continue
+        tot += 1
+        pasos = list(zip(v, v[1:]))
+        no_baja = all((a * b2 > 0) and abs(b2) >= abs(a) - 1e-6 for a, b2 in pasos)
+        # un acumulado casi siempre sube; un gasto fijo (sueldo, arriendo) repite el mismo valor cada mes
+        sube = sum(abs(b2) - abs(a) > 0.5 for a, b2 in pasos) / len(pasos)
+        ok += bool(no_baja and sube >= 0.5)
+    if tot < 8:                      # muy pocas cuentas para decidir sin riesgo
+        return False, (ok / tot if tot else None), tot
+    return (ok / tot) >= umbral, ok / tot, tot
+
+
+def a_movimientos(base: pd.DataFrame, codigos_resultado) -> pd.DataFrame:
+    """Convierte los acumulados del año de las cuentas de resultados en el movimiento de cada mes
+    (acumulado del mes − acumulado del mes anterior), fila por fila (cuenta + tercero)."""
+    b = base.copy()
+    mask = b["cod"].map(lambda c: _es_de_resultados(c, codigos_resultado)) & b["Mes"].isin(MESES_ORDEN)
+    if not mask.any():
+        return b
+    b["Saldo Mes"] = b["Saldo Mes"].astype(float)
+    sub = b.loc[mask, ["cod", "Nit", "Nombre tercero", "Mes", "Saldo Mes"]].copy()
+    nit = sub["Nit"].astype(str).str.strip().str.replace(r"\.0$", "", regex=True).where(sub["Nit"].notna(), "")
+    ter = sub["Nombre tercero"].astype(str).str.strip().where(sub["Nombre tercero"].notna(), "")
+    sub["_k"] = sub["cod"] + "|" + nit.where(nit != "", ter)          # el Nit identifica al tercero; el nombre solo si no hay Nit
+    sub["_m"] = sub["Mes"].map(MESES_ORDEN.index)
+    vacios = set(sub.groupby("_m")["Saldo Mes"].apply(lambda x: x.abs().sum() < 1e-9).loc[lambda x: x].index)   # meses sin dato
+    util = sub[~sub["_m"].isin(vacios)]
+    suma = util.groupby(["_k", "_m"])["Saldo Mes"].sum().sort_index()
+    mov = suma.groupby(level=0).diff().fillna(suma)       # el primer mes que aparece queda igual
+    primera = ~sub.duplicated(["_k", "_m"])                # si una cuenta+tercero trae dos filas en el mes, el movimiento va en la primera
+    nuevo = [float(mov.loc[(k, m)]) if (p and m not in vacios and (k, m) in mov.index) else 0.0
+             for k, m, p in zip(sub["_k"], sub["_m"], primera)]
+    b.loc[mask, "Saldo Mes"] = nuevo
+    return b
+
+
+def normalizar_resultados(base: pd.DataFrame, codigos_resultado, modo: str = MODO_AUTO):
+    """(base con movimientos, info). info: modo usado, si se detectó, proporción y cuentas revisadas."""
+    acum, prop, n = detectar_acumulado(base, codigos_resultado)
+    if modo == MODO_ACUMULADO:
+        usar = True
+    elif modo == MODO_MOVIMIENTO:
+        usar = False
+    else:
+        usar = acum
+    info = {"acumulado": usar, "detectado": acum, "proporcion": prop, "cuentas": n, "modo": modo}
+    return (a_movimientos(base, codigos_resultado) if usar else base), info
+
+
+# ── Qué falta para que cuadre ────────────────────────────────────────────────────────────────────
+def _suma_hojas(base: pd.DataFrame, cod: str, meses) -> float:
+    """Suma del detalle (las cuentas de más abajo) de una cuenta, sin usar su propio total."""
+    b = base[(base["cod"] != "") & base["cod"].str.startswith(cod) & base["Mes"].isin(list(meses))]
+    prefs = _prefijos(base["cod"])
+    return float(b[~b["cod"].isin(prefs)]["Saldo Mes"].sum())
+
+
+def _lado_de_codigo(cod: str, cfg=None):
+    v = _val(cfg)
+    for lado in ("activo", "pasivo", "resultado"):
+        if any(cod.startswith(c) for c in v[lado]):
+            return lado
+    return None
+
+
+def desconocidas_al_corte(base: pd.DataFrame, catalogo: dict, mes: str, cfg=None) -> list:
+    """Categorías del archivo que el programa no conoce, con cuánto suman al corte en activos, pasivos y resultados."""
+    conocidos = set(_canon(catalogo))
+    g = base[base["Grupo"].notna() & (base["cod"] != "")]
+    g = g[~g["Grupo"].map(_clave_grupo).isin(conocidos) & (g["Grupo"].astype(str).str.strip() != "")]
+    out = []
+    for nombre, f in g.groupby("Grupo"):
+        if es_grupo_patrimonio(nombre):
+            continue
+        suma = {"activo": 0.0, "pasivo": 0.0, "resultado": 0.0}
+        for lado in suma:
+            sel = f[f["cod"].map(lambda c: _lado_de_codigo(c, cfg) == lado)]
+            meses = meses_hasta(mes) if lado == "resultado" else [mes]
+            suma[lado] = float(sel.loc[sel["Mes"].isin(meses), "Saldo Mes"].sum())
+        out.append({"grupo": nombre.strip(), **suma})
+    return out
+
+
+def conciliar(base: pd.DataFrame, mes: str, validaciones: list, sin_cat: pd.DataFrame, catalogo: dict,
+              cfg=None, reglas=None):
+    """Explica cada total que no cuadra, cuenta por cuenta. Devuelve (resumen, detalle):
+    resumen = por control: lo que falta, lo explicado y lo que queda sin explicar;
+    detalle = las cuentas (código y nombre) que explican la diferencia, con el motivo y qué hacer."""
+    v = _val(cfg)
+    ajuste = {"Total activos": ("activo", 1.0), "Total pasivos": ("pasivo", -1.0),
+              "Resultado del período": ("resultado", -1.0)}
+    conocidos = set(_canon(catalogo))
+    hoja_mask = ~base["cod"].isin(_prefijos(base["cod"])) & (base["cod"] != "")
+    desc = descuadres_jerarquia(base, 0.5, mes, cfg)
+    cods_regla = [c for c, _ in (reglas or [])]
+    res_filas, det = [], []
+    for val in validaciones:
+        if val["estado"] != "Diferencia" or val["anexo"] is None:
+            continue
+        nombre = val["control"].split(" (")[0]
+        faltante = float(val["anexo"]) - float(val["calculado"])
+        comps = []                                   # (código, cuenta, importe, motivo, qué hacer)
+        if nombre in ajuste:
+            lado, f = ajuste[nombre]
+            meses = meses_hasta(mes) if lado == "resultado" else [mes]
+            esta = lambda c: _lado_de_codigo(c, cfg) == lado
+            if sin_cat is not None and len(sin_cat):
+                for _, r in sin_cat[sin_cat["Código"].map(esta)].iterrows():
+                    comps.append((r["Código"], r["Cuenta"], f * float(r["Valor al corte"]),
+                                  "Sin categoría", "Asígnala a una categoría (mapa de cuentas o regla)"))
+            g = base[hoja_mask & base["Grupo"].notna() & base["Mes"].isin(meses)]
+            g = g[~g["Grupo"].map(_clave_grupo).isin(conocidos) & (g["Grupo"].astype(str).str.strip() != "")]
+            g = g[~g["Grupo"].map(es_grupo_patrimonio) & g["cod"].map(esta)]
+            g = g[~g["cod"].map(lambda c: any(c.startswith(r) for r in cods_regla))]      # ya resueltas con una regla
+            for (grupo, cod), x in (g.groupby(["Grupo", "cod"]) if len(g) else []):
+                imp = float(x["Saldo Mes"].sum())
+                if abs(imp) > 0.005:
+                    comps.append((cod, str(x["Nombre cuenta"].iloc[0]).strip(), f * imp,
+                                  f"Su categoría «{str(grupo).strip()}» no la conoce el programa",
+                                  "Resuélvela en «Categorías que trae el archivo…»"))
+            if len(desc):
+                d = desc[desc["Código"].map(esta) & desc["Mes"].isin(meses)]
+                hondos = [c for c in d["Código"] if not any(o != c and o.startswith(c) for o in d["Código"])]
+                for _, r in d[d["Código"].isin(hondos)].groupby("Código", as_index=False).agg(
+                        {"Cuenta": "first", "Diferencia": "sum"}).iterrows():
+                    comps.append((r["Código"], str(r["Cuenta"]).strip(), f * float(r["Diferencia"]),
+                                  "Su total en el Anexo no coincide con la suma de su detalle",
+                                  "Agrega este código a su categoría con una regla (toma el total de la cuenta) o corrige el archivo"))
+        elif nombre.startswith("Patrimonio"):
+            lineas = [c for codes in ((cfg or {}).get("pat") or PAT_DEFECTO).values() for c in codes]
+            b = base[hoja_mask & (base["Mes"] == mes)]
+            fuera = b[b["cod"].map(lambda c: any(c.startswith(r) for r in v["patrimonio"])
+                                   and not any(c.startswith(l) for l in lineas))]
+            for cod, x in fuera.groupby("cod"):
+                imp = float(x["Saldo Mes"].sum())
+                if abs(imp) > 0.005:
+                    comps.append((cod, str(x["Nombre cuenta"].iloc[0]).strip(), -imp,
+                                  "Cuenta del patrimonio que no está en ninguna línea",
+                                  "Agrega su código a una línea del patrimonio (Categorías → Avanzado)"))
+        else:
+            continue
+        explicado = sum(c[2] for c in comps)
+        for cod, cuenta, imp, motivo, que in comps:
+            det.append({"Control": nombre, "Código": cod, "Cuenta": cuenta, "Importe": imp, "Motivo": motivo, "Qué hacer": que})
+        res_filas.append({"Control": nombre, "Falta sumar": faltante, "Explicado por las cuentas": explicado,
+                          "Sin explicar": faltante - explicado})
+    return (pd.DataFrame(res_filas, columns=["Control", "Falta sumar", "Explicado por las cuentas", "Sin explicar"]),
+            pd.DataFrame(det, columns=["Control", "Código", "Cuenta", "Importe", "Motivo", "Qué hacer"]))
 
 
 # ── Validaciones de totales contra el Anexo ───────────────────────────────────

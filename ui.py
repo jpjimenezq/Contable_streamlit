@@ -243,8 +243,17 @@ input, textarea { color: var(--text) !important; }
 [data-testid="stExpander"] { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; box-shadow: var(--shadow); }
 [data-testid="stExpander"] summary { font-weight: 600; color: var(--heading); }
 
-.stTabs [data-baseweb="tab-list"] { gap: 4px; border-bottom: 1px solid var(--border); }
-.stTabs [data-baseweb="tab"] { padding: 10px 16px; font-weight: 600; color: var(--muted); }
+.stTabs { position: relative; }
+.stTabs [data-baseweb="tab-list"] { gap: 4px; border-bottom: 1px solid var(--border); overflow-x: auto;
+    scrollbar-width: none; scroll-behavior: smooth; }
+.stTabs [data-baseweb="tab-list"]::-webkit-scrollbar { display: none; }
+.stTabs [data-baseweb="tab"] { padding: 10px 16px; font-weight: 600; color: var(--muted); flex-shrink: 0; white-space: nowrap; }
+/* Flechas para moverse entre las pestañas cuando no caben (las agrega el script de abajo) */
+.tab-flecha { position: absolute; z-index: 5; width: 30px; height: 34px; display: none; align-items: center; justify-content: center;
+    padding: 0; border-radius: 10px; border: 1px solid var(--border); background: var(--surface); color: var(--brand);
+    cursor: pointer; box-shadow: var(--shadow); transition: .15s; }
+.tab-flecha:hover { background: var(--brand-soft); border-color: var(--brand); }
+.tab-flecha.izq { left: 0; } .tab-flecha.der { right: 0; }
 .stTabs [aria-selected="true"] { color: var(--brand); }
 .stTabs [data-baseweb="tab-highlight"] { background: var(--brand); height: 3px; border-radius: 3px; }
 
@@ -370,6 +379,72 @@ def _estilos() -> str:
             .replace("__NAV_ICONS__", nav))
 
 
+
+_FLECHAS_JS = """
+(function () {
+    var CHEV_I = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>';
+    var CHEV_D = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>';
+    function montar() {
+        document.querySelectorAll('[data-baseweb="tab-list"]').forEach(function (tl) {
+            var cont = tl.closest('.stTabs');
+            if (!cont || cont.__flechas) return;
+            cont.__flechas = true;
+            var izq = document.createElement('button'), der = document.createElement('button');
+            izq.type = der.type = 'button';
+            izq.className = 'tab-flecha izq'; der.className = 'tab-flecha der';
+            izq.setAttribute('aria-label', 'Pestañas anteriores'); der.setAttribute('aria-label', 'Pestañas siguientes');
+            izq.innerHTML = CHEV_I; der.innerHTML = CHEV_D;
+            cont.appendChild(izq); cont.appendChild(der);
+            function act() {
+                var resto = tl.scrollWidth - tl.clientWidth;
+                izq.style.display = tl.scrollLeft > 2 ? 'flex' : 'none';
+                der.style.display = tl.scrollLeft < resto - 2 ? 'flex' : 'none';
+                var top = Math.max(0, (tl.offsetHeight - 34) / 2) + 'px';
+                izq.style.top = top; der.style.top = top;
+            }
+            izq.onclick = function () { tl.scrollBy({ left: -Math.max(180, tl.clientWidth * 0.6), behavior: 'smooth' }); };
+            der.onclick = function () { tl.scrollBy({ left: Math.max(180, tl.clientWidth * 0.6), behavior: 'smooth' }); };
+            tl.addEventListener('scroll', act);
+            window.addEventListener('resize', act);
+            if (window.ResizeObserver) new ResizeObserver(act).observe(tl);
+            act();
+        });
+    }
+    // Recordar la pestaña elegida: Streamlit vuelve a la primera cada vez que la página se recalcula
+    // (por ejemplo al escribir en un campo o pulsar un botón dentro de una pestaña).
+    var seleccion = {};
+    function clave(tl) {
+        return Array.prototype.map.call(tl.querySelectorAll('[role="tab"]'), function (t) { return t.textContent.trim(); }).join('|');
+    }
+    document.addEventListener('click', function (ev) {
+        if (!ev.isTrusted || !ev.target.closest) return;
+        var tab = ev.target.closest('[role="tab"]');
+        var tl = tab && tab.closest('[data-baseweb="tab-list"]');
+        if (tl) seleccion[clave(tl)] = tab.textContent.trim();
+    }, true);
+    function restaurar() {
+        document.querySelectorAll('[data-baseweb="tab-list"]').forEach(function (tl) {
+            var quiero = seleccion[clave(tl)];
+            if (!quiero) return;
+            var tabs = tl.querySelectorAll('[role="tab"]');
+            for (var i = 0; i < tabs.length; i++) {
+                if (tabs[i].textContent.trim() === quiero) {
+                    if (tabs[i].getAttribute('aria-selected') !== 'true') tabs[i].click();
+                    break;
+                }
+            }
+        });
+    }
+    var pendiente = false;
+    new MutationObserver(function () {
+        if (pendiente) return;
+        pendiente = true;
+        requestAnimationFrame(function () { pendiente = false; montar(); restaurar(); });
+    }).observe(document.body, { childList: true, subtree: true });
+    montar();
+})();
+"""
+
 # ── Botón de modo claro / oscuro ──────────────────────────────────────────────
 # Streamlit guarda el tema elegido en localStorage (una clave por ruta); el botón
 # escribe esa clave, recuerda la elección en 'portalTheme' y recarga. El atributo data-theme hace que los estilos propios sigan la misma elección.
@@ -413,6 +488,11 @@ _THEME_HTML = """
         if (!desfasado) P.sessionStorage.removeItem('portalThemeReload');
     }
 
+    if (!D.getElementById('portal-flechas-v2')) {
+        const sc = D.createElement('script'); sc.id = 'portal-flechas-v2';
+        sc.textContent = __FLECHAS__;
+        D.head.appendChild(sc);
+    }
     const modo = pref || sistema;
     D.documentElement.setAttribute('data-theme', modo);
     const css = P.getComputedStyle(D.documentElement);
@@ -441,7 +521,7 @@ def theme_toggle():
                 'stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
                 + cuerpo + "</svg>")
     html = (_THEME_HTML.replace("__SUN__", _svg(_ICONS["sun"])).replace("__MOON__", _svg(_ICONS["moon"]))
-            .replace("__CSS__", json.dumps(_FUENTE_CSS + _estilos())))
+            .replace("__CSS__", json.dumps(_FUENTE_CSS + _estilos())).replace("__FLECHAS__", json.dumps(_FLECHAS_JS)))
     with st.sidebar:
         components.html(html, height=48)
 
