@@ -43,6 +43,8 @@ def restaurar_sesion() -> bool:
         return False
 
     credenciales, cookie = _configuracion()
+    if cookie["key"] == "clave_secreta_cambiar":      # clave por defecto: no se confía en la cookie
+        return False
     try:
         token = st.context.cookies.get(cookie["name"])
     except Exception:
